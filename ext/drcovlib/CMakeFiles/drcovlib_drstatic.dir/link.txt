@@ -1,0 +1,2 @@
+/usr/bin/ar qc ../lib64/release/libdrcovlib_drstatic.a CMakeFiles/drcovlib_drstatic.dir/drcovlib.c.o CMakeFiles/drcovlib_drstatic.dir/modules.c.o
+/usr/bin/ranlib ../lib64/release/libdrcovlib_drstatic.a

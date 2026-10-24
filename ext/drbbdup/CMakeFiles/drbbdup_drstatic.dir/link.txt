@@ -1,0 +1,2 @@
+/usr/bin/ar qc ../lib64/release/libdrbbdup_drstatic.a CMakeFiles/drbbdup_drstatic.dir/drbbdup.c.o
+/usr/bin/ranlib ../lib64/release/libdrbbdup_drstatic.a

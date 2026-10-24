@@ -1,0 +1,2 @@
+/usr/bin/ar qc ../lib64/release/libdrutil_drstatic.a CMakeFiles/drutil_drstatic.dir/drutil.c.o
+/usr/bin/ranlib ../lib64/release/libdrutil_drstatic.a

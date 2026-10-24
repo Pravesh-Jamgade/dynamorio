@@ -1,0 +1,2 @@
+/usr/bin/ar qc ../lib64/release/libdrwrap_drstatic.a CMakeFiles/drwrap_drstatic.dir/drwrap.c.o CMakeFiles/drwrap_drstatic.dir/drwrap_asm_x86.asm.o
+/usr/bin/ranlib ../lib64/release/libdrwrap_drstatic.a

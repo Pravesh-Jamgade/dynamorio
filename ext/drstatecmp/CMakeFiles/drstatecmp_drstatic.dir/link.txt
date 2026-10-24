@@ -1,0 +1,2 @@
+/usr/bin/ar qc ../lib64/release/libdrstatecmp_drstatic.a CMakeFiles/drstatecmp_drstatic.dir/drstatecmp.c.o
+/usr/bin/ranlib ../lib64/release/libdrstatecmp_drstatic.a

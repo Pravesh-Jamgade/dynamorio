@@ -1,0 +1,2 @@
+/usr/bin/ar qc ../lib64/release/libdrmgr_drstatic.a CMakeFiles/drmgr_drstatic.dir/drmgr.c.o
+/usr/bin/ranlib ../lib64/release/libdrmgr_drstatic.a

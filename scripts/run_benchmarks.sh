@@ -15,7 +15,7 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # Determine repository root directory.
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 # Set default simulator launcher path.
-DRRUN="${REPO_ROOT}/build/bin64/drrun"
+DRRUN="${REPO_ROOT}/bin64/drrun"
 # Set default configuration file.
 CONFIG_FILE="${REPO_ROOT}/configs/o3_server.ini"
 # Set default output directory for results and logs.

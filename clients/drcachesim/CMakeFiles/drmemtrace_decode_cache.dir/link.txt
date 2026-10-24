@@ -1,0 +1,2 @@
+/usr/bin/ar qc ../lib64/release/libdrmemtrace_decode_cache.a CMakeFiles/drmemtrace_decode_cache.dir/tools/common/decode_cache.cpp.o CMakeFiles/drmemtrace_decode_cache.dir/tracer/raw2trace_shared.cpp.o
+/usr/bin/ranlib ../lib64/release/libdrmemtrace_decode_cache.a

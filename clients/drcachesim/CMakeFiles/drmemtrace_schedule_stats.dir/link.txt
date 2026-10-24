@@ -1,0 +1,2 @@
+/usr/bin/ar qc ../lib64/release/libdrmemtrace_schedule_stats.a CMakeFiles/drmemtrace_schedule_stats.dir/tools/schedule_stats.cpp.o
+/usr/bin/ranlib ../lib64/release/libdrmemtrace_schedule_stats.a

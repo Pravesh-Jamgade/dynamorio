@@ -1,0 +1,4 @@
+/usr/bin/c++ -fPIC   -DX64   -DX64 -Wl,--hash-style=both -shared -Wl,-soname,libempty_creator.so -o ../../../../lib64/release/libempty_creator.so CMakeFiles/empty_creator.dir/empty_creator.cpp.o  ../../../../lib64/release/libdrmemtrace_empty.a 
+/usr/bin/objcopy --only-keep-debug ../../../../lib64/release/libempty_creator.so ../../../../lib64/release/libempty_creator.so.debug
+/usr/bin/objcopy --add-gnu-debuglink=../../../../lib64/release/libempty_creator.so.debug ../../../../lib64/release/libempty_creator.so
+/usr/bin/strip -g -x ../../../../lib64/release/libempty_creator.so

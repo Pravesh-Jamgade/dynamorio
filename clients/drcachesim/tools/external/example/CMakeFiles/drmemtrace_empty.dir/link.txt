@@ -1,0 +1,2 @@
+/usr/bin/ar qc ../../../../lib64/release/libdrmemtrace_empty.a CMakeFiles/drmemtrace_empty.dir/empty.cpp.o CMakeFiles/drmemtrace_empty.dir/__/__/__/common/options.cpp.o
+/usr/bin/ranlib ../../../../lib64/release/libdrmemtrace_empty.a

@@ -1,0 +1,2 @@
+/usr/bin/ar qc ../lib64/release/libdrcontainers_drstatic.a CMakeFiles/drcontainers_drstatic.dir/hashtable.c.o CMakeFiles/drcontainers_drstatic.dir/drvector.c.o CMakeFiles/drcontainers_drstatic.dir/drtable.c.o
+/usr/bin/ranlib ../lib64/release/libdrcontainers_drstatic.a

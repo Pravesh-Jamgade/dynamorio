@@ -1,0 +1,2 @@
+/usr/bin/ar qc ../lib64/release/libdrmemtrace_mutex_dbg_owned.a CMakeFiles/drmemtrace_mutex_dbg_owned.dir/common/mutex_dbg_owned.cpp.o
+/usr/bin/ranlib ../lib64/release/libdrmemtrace_mutex_dbg_owned.a

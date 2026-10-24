@@ -1,0 +1,2 @@
+/usr/bin/ar qc ../lib64/release/libdrreg_drstatic.a CMakeFiles/drreg_drstatic.dir/drreg.c.o
+/usr/bin/ranlib ../lib64/release/libdrreg_drstatic.a

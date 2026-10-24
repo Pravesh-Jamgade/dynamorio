@@ -1,0 +1,4 @@
+/usr/bin/c++ -Wl,--hash-style=both  CMakeFiles/run_cpu_sim.dir/simulator/cpu/run_cpu_sim.cpp.o  -o ../bin64/run_cpu_sim  ../lib64/release/libdrmemtrace_simulator.a ../../lib64/libdrfrontendlib.a ../../lib64/libdrlibc.a ../../lib64/libdrmemfuncs.a 
+/usr/bin/objcopy --only-keep-debug ../bin64/run_cpu_sim ../bin64/run_cpu_sim.debug
+/usr/bin/objcopy --add-gnu-debuglink=../bin64/run_cpu_sim.debug ../bin64/run_cpu_sim
+/usr/bin/strip -g -x ../bin64/run_cpu_sim
