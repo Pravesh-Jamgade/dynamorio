@@ -209,8 +209,12 @@ radix_page_table_t::walk_and_populate(
     if (result_out == nullptr) {
         return false;
     }
+    // Preserve configured sector size before resetting output structure.
+    size_t req_sector_size = result_out->sector_size;
     // Reset the output walk result fields.
     *result_out = ptw_result_t();
+    // Restore preserved sector size.
+    result_out->sector_size = req_sector_size;
     result_out->pid = pid_;
     result_out->virt_addr = vaddr;
     // Query the huge page detector (if provided) for the page granularity of `vaddr`.
@@ -283,6 +287,74 @@ radix_page_table_t::walk_and_populate(
             result_out->phys_addr = entry.get_phys_addr() + page_offset;
             result_out->is_page_fault = faulted;
             result_out->success = true;
+
+            // When sector mode is active (sector_size > 1) and terminal leaf is 4 KB:
+            // Fetch/populate all `sector_size` PTEs from the leaf node that share `entry_offset / sector_size`.
+            if (result_out->sector_size > 1 && leaf_kind == page_size_kind_t::PAGE_SIZE_4KB) {
+                // Compute base index in the leaf table: entries with identical entry_offset / sector_size.
+                size_t base_idx = (idx / result_out->sector_size) * result_out->sector_size;
+                // Compute sector-aligned virtual base address.
+                addr_t vaddr_base = (vaddr & ~((static_cast<addr_t>(result_out->sector_size) * 4096ULL) - 1ULL));
+                // Iterate across all sub-entries within the sector (2, 4, or 8).
+                for (size_t s = 0; s < result_out->sector_size; ++s) {
+                    size_t cur_idx = base_idx + s;                                     // Target leaf entry index.
+                    addr_t cur_vaddr = vaddr_base + static_cast<addr_t>(s) * 4096ULL;  // Virtual address of sub-entry.
+                    page_table_entry_t &pte = cur_node->get_entry(cur_idx);             // Reference leaf PTE.
+                    bool is_demand_entry = (cur_idx == idx);                            // Check if this sub-entry is the demand page.
+                    bool has_valid_pfn = false;                                         // Track if sub-entry has a valid PFN.
+
+                    // Check whether this entry already has a valid physical mapping.
+                    if (pte.is_present()) {                                             // Check if PTE was already populated.
+                        has_valid_pfn = true;                                           // Already-present PTE has valid PFN.
+                    } else if (is_demand_entry) {                                       // Check if this is the demand entry.
+                        has_valid_pfn = true;                                           // Demand page is always materialized on miss.
+                    } else if (external_v2p != nullptr && !external_v2p->empty()) {     // Check if external pagemap map is provided.
+                        // Sibling entry: only valid if explicitly present in the external pagemap (Bit 63 == 1).
+                        addr_t sib_vpage_4kb = page_size_helper_t::align_to_page(cur_vaddr, page_size_kind_t::PAGE_SIZE_4KB); // Align to 4 KB.
+                        auto it_v2p = external_v2p->find(sib_vpage_4kb);                 // Lookup sibling page in pagemap table.
+                        if (it_v2p != external_v2p->end()) {                            // Sibling page was valid in pagemap!
+                            has_valid_pfn = true;                                       // Mark sibling PFN valid.
+                        } else {                                                        // Sibling was unmapped / invalid in pagemap!
+                            has_valid_pfn = false;                                      // Mark sibling sub-entry invalid.
+                        }
+                    } else {                                                            // No external pagemap (synthetic mode).
+                        has_valid_pfn = true;                                           // Eagerly synthesize sibling frame.
+                    }
+
+                    // If the entry has a valid PFN and is not yet mapped in the page table, allocate its frame.
+                    if (has_valid_pfn && !pte.is_present()) {                           // Check if frame allocation needed.
+                        addr_t sib_frame = resolve_leaf_physical_frame(cur_vaddr, page_size_kind_t::PAGE_SIZE_4KB, external_v2p); // Resolve frame.
+                        pte.set_present(true);                                          // Mark sibling PTE present.
+                        pte.set_writable(true);                                         // Mark sibling writable.
+                        pte.set_user_accessible(true);                                  // Mark user accessible.
+                        pte.set_huge_page(false);                                       // Standard 4 KB page.
+                        pte.set_phys_addr(sib_frame);                                   // Store mapped frame address.
+                    }
+
+                    // Construct sector entry record.
+                    ptw_sector_entry_t s_ent;                                            // Instantiate sector entry record.
+                    s_ent.valid = has_valid_pfn;                                        // Reflect valid/invalid PFN status.
+                    s_ent.vaddr = cur_vaddr;                                            // Virtual page address.
+                    s_ent.paddr = has_valid_pfn ? pte.get_phys_addr() : 0;              // Physical frame address (or 0 if invalid).
+                    s_ent.ppn = has_valid_pfn ? (pte.get_phys_addr() >> 12) : 0;        // PPN (or 0 if invalid).
+                    s_ent.page_size_kind = page_size_kind_t::PAGE_SIZE_4KB;             // 4 KB page kind.
+                    s_ent.dirty = has_valid_pfn ? pte.is_dirty() : false;               // Propagate dirty status if valid.
+                    result_out->sector_entries.push_back(s_ent);                        // Append sector entry.
+                }
+            } else if (result_out->sector_size > 1) {
+                // For huge page leaf (2 MB or 1 GB), all sector sub-entries share the huge frame.
+                addr_t vaddr_base = (vaddr & ~((static_cast<addr_t>(result_out->sector_size) * 4096ULL) - 1ULL));
+                for (size_t s = 0; s < result_out->sector_size; ++s) {
+                    ptw_sector_entry_t s_ent;
+                    s_ent.valid = true;                                                 // Mark valid.
+                    s_ent.vaddr = vaddr_base + static_cast<addr_t>(s) * 4096ULL;        // Virtual page address.
+                    s_ent.paddr = entry.get_phys_addr() + static_cast<addr_t>(s) * 4096ULL; // Linear offset frame.
+                    s_ent.ppn = s_ent.paddr >> 12;                                      // Physical page number.
+                    s_ent.page_size_kind = leaf_kind;                                   // Huge page granularity.
+                    s_ent.dirty = entry.is_dirty();                                     // Propagate dirty status.
+                    result_out->sector_entries.push_back(s_ent);                        // Append sector entry.
+                }
+            }
             return true;
         }
         // Intermediate level: check if the child page table node already exists.
