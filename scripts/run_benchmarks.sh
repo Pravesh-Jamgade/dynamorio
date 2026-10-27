@@ -25,7 +25,7 @@ APP="all"
 # Set default execution mode (smoke or large).
 MODE="smoke"
 # Set default heartbeat interval (10,000,000 instructions; 0 disables).
-HEARTBEAT="10000000"
+HEARTBEAT="0"
 # Set default reference limit (empty means run to completion).
 SIM_REFS=""
 # Set default GUPS memory allocation in GB (0=256MB smoke; 1=1GB; can be set to 64, 128, etc.).
