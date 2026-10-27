@@ -119,6 +119,8 @@ cpu_simulator_t::cpu_simulator_t(const cpu_simulator_knobs_t &knobs)
         walkers_[i]->set_sector_size(sector);
         // Configure hardware walker latencies (PWC=4, L1D=4, L2=14, L3=34, DRAM).
         walkers_[i]->set_latencies(4, 4, 14, 34, knobs_.dram_latency);
+        // Configure OS demand page fault latency penalty.
+        walkers_[i]->set_page_fault_penalty(knobs_.page_fault_penalty);
 
         // Configure L2 TLB sector size.
         l2_tlbs_[i]->set_sector_size(sector);
@@ -251,6 +253,7 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
     int64_t total_branch_squash_cycles = 0; // Aggregate branch squash cycles.
     int64_t total_icache_miss_cycles = 0;   // Aggregate L1I miss stall cycles.
     int64_t total_itlb_miss_cycles = 0;     // Aggregate L1 ITLB miss stall cycles.
+    int64_t total_page_fault_stall_cycles = 0; // Aggregate OS page fault stall cycles.
 
     int64_t bp_branches = 0;               // Aggregate branch count.
     int64_t bp_mispredicted = 0;           // Aggregate branch mispredictions.
@@ -281,6 +284,7 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
             total_branch_squash_cycles += cores_[i]->branch_squash_cycles();                        // Squash cycles.
             total_icache_miss_cycles += cores_[i]->icache_miss_stall_cycles();                      // Icache stalls.
             total_itlb_miss_cycles += cores_[i]->itlb_miss_stall_cycles();                          // ITLB stalls.
+            total_page_fault_stall_cycles += cores_[i]->page_fault_stall_cycles();                  // Page fault stalls.
 
             bp_branches += cores_[i]->get_branch_predictor().total_branches();                    // Branches.
             bp_mispredicted += cores_[i]->get_branch_predictor().mispredicted_branches();          // Mispredicts.
@@ -322,6 +326,23 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
             commit_str = DYNAMORIO_GIT_COMMIT;
         }
 #endif
+    }
+    // Fallback: Query current git commit hash dynamically if still unpopulated.
+    if (commit_str.empty() || commit_str == "unknown") {
+        FILE *git_pipe = popen("git rev-parse HEAD 2>/dev/null", "r");
+        if (git_pipe != nullptr) {
+            char gbuf[128];
+            if (fgets(gbuf, sizeof(gbuf), git_pipe) != nullptr) {
+                std::string ghash(gbuf);
+                while (!ghash.empty() && (ghash.back() == '\n' || ghash.back() == '\r' || ghash.back() == ' ')) {
+                    ghash.pop_back();
+                }
+                if (!ghash.empty()) {
+                    commit_str = ghash; // Store runtime git commit hash.
+                }
+            }
+            pclose(git_pipe);
+        }
     }
 
     // 1. Output simulation metadata: config file used and git commit ID.
@@ -374,8 +395,11 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
     os << "l2_tlb_assoc, " << knobs_.l2_tlb_assoc << "\n";
     os << "l2_tlb_sector_size, " << knobs_.l2_tlb_sector_size << "\n";
     os << "dram_latency, " << knobs_.dram_latency << "\n";
+    os << "page_fault_penalty, " << knobs_.page_fault_penalty << "\n";
     os << "sim_refs, " << knobs_.sim_refs << "\n";
     os << "heartbeat_interval, " << knobs_.heartbeat_interval << "\n";
+    // Separate configuration metadata block from runtime performance statistics.
+    os << "-------------------------------------------------------------------\n";
 
     // Output scalar metrics in CSV format.
     os << std::fixed << std::setprecision(4);                                       // Set precision.
@@ -389,6 +413,7 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
     os << "branch_squash_cycles, " << total_branch_squash_cycles << "\n";           // Output squash cycles.
     os << "icache_miss_stall_cycles, " << total_icache_miss_cycles << "\n";         // Output icache stalls.
     os << "itlb_miss_stall_cycles, " << total_itlb_miss_cycles << "\n";             // Output ITLB stalls.
+    os << "page_fault_stall_cycles, " << total_page_fault_stall_cycles << "\n";     // Output page fault stall cycles.
 
     // Output branch predictor metrics.
     os << "BP branches, " << bp_branches << "\n";                                   // Output branches.
@@ -666,6 +691,7 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
         os << "PTW 2MB walks, " << m_stats.get_walks_2mb() << "\n";                  // 2MB walks.
         os << "PTW 1GB walks, " << m_stats.get_walks_1gb() << "\n";                  // 1GB walks.
         os << "PTW page faults, " << m_stats.get_page_faults() << "\n";              // Page faults.
+        os << "PTW page fault penalty, " << knobs_.page_fault_penalty << "\n";       // OS page fault penalty.
         os << "PTW memory reads, " << m_stats.get_total_ptw_memory_reads() << "\n";  // PTE memory reads.
         os << "PWC hits, " << m_stats.get_pwc_hits() << "\n";                        // PWC hits.
         os << "PWC misses, " << m_stats.get_pwc_misses() << "\n";                    // PWC misses.
@@ -726,6 +752,14 @@ cpu_simulator_t::print_results()
     std::cerr << "===================================================================\n";
     std::cerr << "       OUT-OF-ORDER CPU, MMU & 3-LEVEL CACHE SIMULATION RESULTS     \n";
     std::cerr << "===================================================================\n";
+    std::cerr << "  Configuration & Simulation Metadata:\n";
+    std::cerr << "    Config file:               " << (knobs_.config_file.empty() ? "default" : knobs_.config_file) << "\n";
+    std::cerr << "    Num cores:                 " << knobs_.num_cores << "\n";
+    std::cerr << "    ROB capacity:              " << knobs_.rob_capacity << " entries\n";
+    std::cerr << "    L2 TLB sector size:        " << knobs_.l2_tlb_sector_size << "\n";
+    std::cerr << "    DRAM latency:              " << knobs_.dram_latency << " cycles\n";
+    std::cerr << "    Page fault penalty:        " << knobs_.page_fault_penalty << " cycles\n";
+    std::cerr << "-------------------------------------------------------------------\n";
 
     // 1. Print per-core CPU pipeline statistics (Fetch, BTB, ROB, LSQ, Cycles, IPC).
     for (unsigned int i = 0; i < knobs_.num_cores; ++i) {
