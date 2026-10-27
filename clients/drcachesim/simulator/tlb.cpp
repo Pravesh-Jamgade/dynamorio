@@ -91,6 +91,10 @@ tlb_t::compute_canonical_tag(memref_pid_t pid, addr_t addr, page_size_kind_t *ki
 void
 tlb_t::request(const memref_t &memref_in)
 {
+    // Reset translation result for this request.
+    last_access_result_ = tlb_access_result_t();
+    last_access_result_.latency_cycles = hit_latency_; // Default hit latency.
+
     // Extract the process ID from the incoming memory reference.
     memref_pid_t pid = memref_in.data.pid;
     // Compute the inclusive final byte address touched by this memory reference.
@@ -125,9 +129,15 @@ tlb_t::request(const memref_t &memref_in)
                 ((tlb_stats_t *)stats_)
                     ->record_page_size_access(typed_fast->get_sub_entry_kind(fast_sub_idx),
                                               true /*hit*/);
+                // Record sector block tag hit on fast path hit.
+                ((tlb_stats_t *)stats_)->record_sector_tag_hit();
             }
             // Update replacement policy state (e.g., LFU counter or LRU age).
             access_update(last_block_idx_, last_way_);
+            // Record translation outcome for fast path hit.
+            last_access_result_.hit_l1 = (parent_ != nullptr);
+            last_access_result_.hit_l2 = (parent_ == nullptr);
+            last_access_result_.latency_cycles = hit_latency_;
             return;
         }
     }
@@ -175,7 +185,13 @@ tlb_t::request(const memref_t &memref_in)
                     ((tlb_stats_t *)stats_)
                         ->record_page_size_access(
                             typed_entry->get_sub_entry_kind(cur_sub_idx), true /*hit*/);
+                    // Record sector block tag hit on regular path hit.
+                    ((tlb_stats_t *)stats_)->record_sector_tag_hit();
                 }
+                // Record translation outcome for hit in this TLB.
+                last_access_result_.hit_l1 = (parent_ != nullptr);
+                last_access_result_.hit_l2 = (parent_ == nullptr);
+                last_access_result_.latency_cycles = hit_latency_;
                 break;
             }
         }
@@ -195,10 +211,23 @@ tlb_t::request(const memref_t &memref_in)
                 }
             }
             if (existing_way >= 0) {
-                way = existing_way; // Reuse existing sector block slot.
+                // Reuse existing sector block slot.
+                way = existing_way;
+                // Sector tag matched in set, but sub-entry was invalid (partial miss).
+                if (stats_ != nullptr) {
+                    // Record sector block tag hit.
+                    ((tlb_stats_t *)stats_)->record_sector_tag_hit();
+                    // Record sector sub-entry invalid miss.
+                    ((tlb_stats_t *)stats_)->record_sector_subentry_miss();
+                }
             } else {
-                // Select the victim way in this set according to the replacement policy.
+                // Select victim way in this set according to replacement policy.
                 way = replace_which_way(block_idx);
+                // Sector tag was not found in set (full sector tag miss).
+                if (stats_ != nullptr) {
+                    // Record full sector tag miss.
+                    ((tlb_stats_t *)stats_)->record_sector_tag_miss();
+                }
             }
             caching_device_block_t *tlb_entry = &get_caching_device_block(block_idx, way);
             tlb_entry_t *typed_entry = (tlb_entry_t *)tlb_entry;
@@ -220,6 +249,11 @@ tlb_t::request(const memref_t &memref_in)
                 // Retrieve the resolved PPN and page size kind installed in the parent TLB.
                 ((tlb_t *)parent_)
                     ->lookup_entry(pid, memref.data.addr, &resolved_ppn, &resolved_kind);
+                const auto &p_res = ((tlb_t *)parent_)->get_last_access_result();
+                last_access_result_.hit_l1 = false;
+                last_access_result_.hit_l2 = p_res.hit_l2;
+                last_access_result_.ptw_walk = p_res.ptw_walk;
+                last_access_result_.latency_cycles = hit_latency_ + p_res.latency_cycles;
             } else if (page_table_walker_ != nullptr) {
                 // This is a last-level (L2) TLB miss and a hardware page table walker is
                 // attached: execute the multi-level radix page table walk!
@@ -228,6 +262,10 @@ tlb_t::request(const memref_t &memref_in)
                 if (page_table_walker_->walk(memref, memref.data.addr, &ptw_res)) {
                     resolved_ppn = ptw_res.page_base_paddr >> 12;
                     resolved_kind = ptw_res.page_size_kind;
+                    last_access_result_.hit_l1 = false;
+                    last_access_result_.hit_l2 = false;
+                    last_access_result_.ptw_walk = true;
+                    last_access_result_.latency_cycles = hit_latency_ + ptw_res.total_latency_cycles;
                     // Install all sector entries brought in from the leaf PTE block!
                     if (sector_size_ > 1) {
                         typed_entry->sector_size_ = sector_size_;
@@ -245,6 +283,11 @@ tlb_t::request(const memref_t &memref_in)
                         }
                     }
                 }
+            } else {
+                last_access_result_.hit_l1 = false;
+                last_access_result_.hit_l2 = false;
+                last_access_result_.ptw_walk = false;
+                last_access_result_.latency_cycles = hit_latency_ + 150;
             }
             // Install the translation into the selected way of this TLB.
             tlb_entry->tag_ = cur_tag;

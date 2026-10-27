@@ -117,19 +117,31 @@ cpu_simulator_t::cpu_simulator_t(const cpu_simulator_knobs_t &knobs)
 
         // Configure walker sector size so leaf walks fetch full sector chunks into cache.
         walkers_[i]->set_sector_size(sector);
+        // Configure hardware walker latencies (PWC=4, L1D=4, L2=14, L3=34, DRAM).
+        walkers_[i]->set_latencies(4, 4, 14, 34, knobs_.dram_latency);
 
         // Configure L2 TLB sector size.
         l2_tlbs_[i]->set_sector_size(sector);
+        // Configure unified L2 TLB hit latency (9 cycles).
+        l2_tlbs_[i]->set_hit_latency(9);
         // Initialize L2 TLB and attach the hardware Page Table Walker.
         l2_tlbs_[i]->init(l2_assoc, static_cast<int>(l2_block_size), l2_num_blocks, nullptr,
                           new tlb_stats_t(static_cast<int>(knobs_.page_size)));
+        // Set L2 TLB capacity in entries for capacity miss classification.
+        l2_tlbs_[i]->get_stats()->set_device_capacity(l2_total_entries);
         l2_tlbs_[i]->set_page_table_walker(walkers_[i].get());
 
         // Initialize L1 ITLB and L1 DTLB, parenting them to L2 TLB.
+        itlbs_[i]->set_hit_latency(1); // 1-cycle L1 ITLB hit latency.
         itlbs_[i]->init(32, static_cast<int>(knobs_.page_size), 32, l2_tlbs_[i].get(),
                         new tlb_stats_t(static_cast<int>(knobs_.page_size)));
+        // Set L1 ITLB capacity in entries.
+        itlbs_[i]->get_stats()->set_device_capacity(32);
+        dtlbs_[i]->set_hit_latency(1); // 1-cycle L1 DTLB hit latency.
         dtlbs_[i]->init(32, static_cast<int>(knobs_.page_size), 32, l2_tlbs_[i].get(),
                         new tlb_stats_t(static_cast<int>(knobs_.page_size)));
+        // Set L1 DTLB capacity in entries.
+        dtlbs_[i]->get_stats()->set_device_capacity(32);
 
         // Configure Out-of-Order CPU core pipeline parameters.
         cpu_core_knobs_t core_knobs;
@@ -238,6 +250,7 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
     int64_t total_stores = 0;              // Aggregate store instructions.
     int64_t total_branch_squash_cycles = 0; // Aggregate branch squash cycles.
     int64_t total_icache_miss_cycles = 0;   // Aggregate L1I miss stall cycles.
+    int64_t total_itlb_miss_cycles = 0;     // Aggregate L1 ITLB miss stall cycles.
 
     int64_t bp_branches = 0;               // Aggregate branch count.
     int64_t bp_mispredicted = 0;           // Aggregate branch mispredictions.
@@ -267,6 +280,7 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
             total_stores += cores_[i]->total_stores();                                             // Stores.
             total_branch_squash_cycles += cores_[i]->branch_squash_cycles();                        // Squash cycles.
             total_icache_miss_cycles += cores_[i]->icache_miss_stall_cycles();                      // Icache stalls.
+            total_itlb_miss_cycles += cores_[i]->itlb_miss_stall_cycles();                          // ITLB stalls.
 
             bp_branches += cores_[i]->get_branch_predictor().total_branches();                    // Branches.
             bp_mispredicted += cores_[i]->get_branch_predictor().mispredicted_branches();          // Mispredicts.
@@ -293,6 +307,76 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
     double overall_cpi = (total_retired > 0) ? (static_cast<double>(total_cycles) / total_retired) : 0.0; // CPI.
     double bp_mispredict_rate = (bp_branches > 0) ? (static_cast<double>(bp_mispredicted) / bp_branches) : 0.0; // Rate.
 
+    // Determine git commit ID string with runtime environment and build macro fallbacks.
+    std::string commit_str = knobs_.commit_id;
+    if (commit_str.empty() || commit_str == "unknown") {
+        // Check runtime environment variable GIT_COMMIT_ID.
+        const char *env_git = getenv("GIT_COMMIT_ID");
+        if (env_git != nullptr && env_git[0] != '\0') {
+            // Use environment commit ID.
+            commit_str = env_git;
+        }
+#ifdef DYNAMORIO_GIT_COMMIT
+        else {
+            // Use build-time commit definition.
+            commit_str = DYNAMORIO_GIT_COMMIT;
+        }
+#endif
+    }
+
+    // 1. Output simulation metadata: config file used and git commit ID.
+    os << "config_file, " << (knobs_.config_file.empty() ? "default" : knobs_.config_file) << "\n";
+    os << "commit_id, " << (commit_str.empty() ? "unknown" : commit_str) << "\n";
+
+    // 2. Output all CPU pipeline, cache hierarchy, MMU, and simulation configuration values.
+    os << "num_cores, " << knobs_.num_cores << "\n";
+    os << "fetch_width, " << knobs_.fetch_width << "\n";
+    os << "decode_width, " << knobs_.decode_width << "\n";
+    os << "dispatch_width, " << knobs_.dispatch_width << "\n";
+    os << "commit_width, " << knobs_.commit_width << "\n";
+    os << "rob_capacity, " << knobs_.rob_capacity << "\n";
+    os << "lq_capacity, " << knobs_.lq_capacity << "\n";
+    os << "sq_capacity, " << knobs_.sq_capacity << "\n";
+    os << "btb_entries, " << knobs_.btb_entries << "\n";
+    os << "branch_mispredict_penalty, " << knobs_.branch_mispredict_penalty << "\n";
+    os << "alu_latency, " << knobs_.alu_latency << "\n";
+    os << "enable_wrong_path, " << (knobs_.enable_wrong_path ? 1 : 0) << "\n";
+    os << "max_speculative_depth, " << knobs_.max_speculative_depth << "\n";
+    os << "line_size, " << knobs_.line_size << "\n";
+    os << "l1i_size, " << knobs_.l1i_size << "\n";
+    os << "l1i_assoc, " << knobs_.l1i_assoc << "\n";
+    os << "l1i_latency, " << knobs_.l1i_latency << "\n";
+    os << "l1i_mshr_capacity, " << knobs_.l1i_mshr_capacity << "\n";
+    os << "l1i_rq_capacity, " << knobs_.l1i_rq_capacity << "\n";
+    os << "l1i_pq_capacity, " << knobs_.l1i_pq_capacity << "\n";
+    os << "l1d_size, " << knobs_.l1d_size << "\n";
+    os << "l1d_assoc, " << knobs_.l1d_assoc << "\n";
+    os << "l1d_mshr_capacity, " << knobs_.l1d_mshr_capacity << "\n";
+    os << "l1d_rq_capacity, " << knobs_.l1d_rq_capacity << "\n";
+    os << "l1d_wq_capacity, " << knobs_.l1d_wq_capacity << "\n";
+    os << "l1d_pq_capacity, " << knobs_.l1d_pq_capacity << "\n";
+    os << "l2_size, " << knobs_.l2_size << "\n";
+    os << "l2_assoc, " << knobs_.l2_assoc << "\n";
+    os << "l2_mshr_capacity, " << knobs_.l2_mshr_capacity << "\n";
+    os << "l2_rq_capacity, " << knobs_.l2_rq_capacity << "\n";
+    os << "l2_wq_capacity, " << knobs_.l2_wq_capacity << "\n";
+    os << "l2_pq_capacity, " << knobs_.l2_pq_capacity << "\n";
+    os << "l3_size, " << knobs_.l3_size << "\n";
+    os << "l3_assoc, " << knobs_.l3_assoc << "\n";
+    os << "l3_mshr_capacity, " << knobs_.l3_mshr_capacity << "\n";
+    os << "l3_rq_capacity, " << knobs_.l3_rq_capacity << "\n";
+    os << "l3_wq_capacity, " << knobs_.l3_wq_capacity << "\n";
+    os << "l3_pq_capacity, " << knobs_.l3_pq_capacity << "\n";
+    os << "page_size, " << knobs_.page_size << "\n";
+    os << "pwc_entries, " << knobs_.pwc_entries << "\n";
+    os << "pwc_assoc, " << knobs_.pwc_assoc << "\n";
+    os << "l2_tlb_entries, " << knobs_.l2_tlb_entries << "\n";
+    os << "l2_tlb_assoc, " << knobs_.l2_tlb_assoc << "\n";
+    os << "l2_tlb_sector_size, " << knobs_.l2_tlb_sector_size << "\n";
+    os << "dram_latency, " << knobs_.dram_latency << "\n";
+    os << "sim_refs, " << knobs_.sim_refs << "\n";
+    os << "heartbeat_interval, " << knobs_.heartbeat_interval << "\n";
+
     // Output scalar metrics in CSV format.
     os << std::fixed << std::setprecision(4);                                       // Set precision.
     os << "ipc, " << overall_ipc << "\n";                                           // Output IPC.
@@ -304,6 +388,7 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
     os << "stores, " << total_stores << "\n";                                       // Output total stores.
     os << "branch_squash_cycles, " << total_branch_squash_cycles << "\n";           // Output squash cycles.
     os << "icache_miss_stall_cycles, " << total_icache_miss_cycles << "\n";         // Output icache stalls.
+    os << "itlb_miss_stall_cycles, " << total_itlb_miss_cycles << "\n";             // Output ITLB stalls.
 
     // Output branch predictor metrics.
     os << "BP branches, " << bp_branches << "\n";                                   // Output branches.
@@ -341,9 +426,13 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
             int64_t hits = l1i_stats->get_metric(metric_name_t::HITS);              // L1I hits.
             int64_t misses = l1i_stats->get_metric(metric_name_t::MISSES);          // L1I misses.
             int64_t comp_misses = l1i_stats->get_metric(metric_name_t::COMPULSORY_MISSES); // Compulsory.
+            int64_t cold_misses = l1i_stats->get_metric(metric_name_t::COLD_MISSES);       // Cold misses.
+            int64_t cap_misses = l1i_stats->get_metric(metric_name_t::CAPACITY_MISSES);    // Capacity misses.
             double miss_rate = (hits + misses > 0) ? (static_cast<double>(misses) / (hits + misses)) : 0.0; // Rate.
             os << "L1I hits, " << hits << "\n";                                     // Output L1I hits.
             os << "L1I misses, " << misses << "\n";                                 // Output L1I misses.
+            os << "L1I cold misses, " << cold_misses << "\n";                       // Output L1I cold misses.
+            os << "L1I capacity misses, " << cap_misses << "\n";                   // Output L1I capacity misses.
             os << "L1I compulsory misses, " << comp_misses << "\n";                 // Output compulsory.
             os << "L1I miss rate, " << miss_rate << "\n";                           // Output miss rate.
         }
@@ -364,9 +453,13 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
             int64_t hits = l1d_stats->get_metric(metric_name_t::HITS);              // L1D hits.
             int64_t misses = l1d_stats->get_metric(metric_name_t::MISSES);          // L1D misses.
             int64_t comp_misses = l1d_stats->get_metric(metric_name_t::COMPULSORY_MISSES); // Compulsory.
+            int64_t cold_misses = l1d_stats->get_metric(metric_name_t::COLD_MISSES);       // Cold misses.
+            int64_t cap_misses = l1d_stats->get_metric(metric_name_t::CAPACITY_MISSES);    // Capacity misses.
             double miss_rate = (hits + misses > 0) ? (static_cast<double>(misses) / (hits + misses)) : 0.0; // Rate.
             os << "L1D hits, " << hits << "\n";                                     // Output L1D hits.
             os << "L1D misses, " << misses << "\n";                                 // Output L1D misses.
+            os << "L1D cold misses, " << cold_misses << "\n";                       // Output L1D cold misses.
+            os << "L1D capacity misses, " << cap_misses << "\n";                   // Output L1D capacity misses.
             os << "L1D compulsory misses, " << comp_misses << "\n";                 // Output compulsory.
             os << "L1D miss rate, " << miss_rate << "\n";                           // Output miss rate.
         }
@@ -392,6 +485,8 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
             int64_t hits = l2_stats->get_metric(metric_name_t::HITS);                // L2 hits.
             int64_t misses = l2_stats->get_metric(metric_name_t::MISSES);            // L2 misses.
             int64_t comp_misses = l2_stats->get_metric(metric_name_t::COMPULSORY_MISSES); // Compulsory.
+            int64_t cold_misses = l2_stats->get_metric(metric_name_t::COLD_MISSES);       // Cold misses.
+            int64_t cap_misses = l2_stats->get_metric(metric_name_t::CAPACITY_MISSES);    // Capacity misses.
             int64_t child_hits = l2_stats->get_metric(metric_name_t::CHILD_HITS);    // Child hits.
             double local_miss_rate = (hits + misses > 0) ? (static_cast<double>(misses) / (hits + misses)) : 0.0;
             double total_miss_rate = (child_hits + hits + misses > 0)
@@ -399,6 +494,8 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
                 : 0.0;
             os << "L2 hits, " << hits << "\n";                                       // Output L2 hits.
             os << "L2 misses, " << misses << "\n";                                   // Output L2 misses.
+            os << "L2 cold misses, " << cold_misses << "\n";                         // Output L2 cold misses.
+            os << "L2 capacity misses, " << cap_misses << "\n";                     // Output L2 capacity misses.
             os << "L2 compulsory misses, " << comp_misses << "\n";                   // Output compulsory.
             os << "L2 local miss rate, " << local_miss_rate << "\n";                 // Output local miss rate.
             os << "L2 child hits, " << child_hits << "\n";                           // Output child hits.
@@ -417,6 +514,8 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
             int64_t hits = l3_stats->get_metric(metric_name_t::HITS);                // LLC hits.
             int64_t misses = l3_stats->get_metric(metric_name_t::MISSES);            // LLC misses.
             int64_t comp_misses = l3_stats->get_metric(metric_name_t::COMPULSORY_MISSES); // Compulsory.
+            int64_t cold_misses = l3_stats->get_metric(metric_name_t::COLD_MISSES);       // Cold misses.
+            int64_t cap_misses = l3_stats->get_metric(metric_name_t::CAPACITY_MISSES);    // Capacity misses.
             int64_t child_hits = l3_stats->get_metric(metric_name_t::CHILD_HITS);    // Child hits.
             double local_miss_rate = (hits + misses > 0) ? (static_cast<double>(misses) / (hits + misses)) : 0.0;
             double total_miss_rate = (child_hits + hits + misses > 0)
@@ -424,10 +523,27 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
                 : 0.0;
             os << "LLC hits, " << hits << "\n";                                      // Output LLC hits.
             os << "LLC misses, " << misses << "\n";                                  // Output LLC misses.
+            os << "LLC cold misses, " << cold_misses << "\n";                         // Output LLC cold misses.
+            os << "LLC capacity misses, " << cap_misses << "\n";                     // Output LLC capacity misses.
             os << "LLC compulsory misses, " << comp_misses << "\n";                  // Output compulsory.
             os << "LLC local miss rate, " << local_miss_rate << "\n";                // Output local miss rate.
             os << "LLC child hits, " << child_hits << "\n";                          // Output child hits.
             os << "LLC total miss rate, " << total_miss_rate << "\n";                // Output total miss rate.
+
+            // LLC Reuse Distance Histogram (Power of 2):
+            // Row 1: Header with power-of-2 labels.
+            os << "LLC, labels of histogram of power of 2";
+            for (const auto &lbl : caching_device_stats_t::get_reuse_histogram_labels()) {
+                os << ", " << lbl; // Print each power-of-2 bin label.
+            }
+            os << "\n";
+            // Row 2: Event counts corresponding to each power-of-2 bin.
+            os << "LLC, event countof histogram power of 2";
+            const auto &hist = l3_stats->get_reuse_histogram();
+            for (int64_t cnt : hist) {
+                os << ", " << cnt; // Print event count for bin.
+            }
+            os << "\n";
         }
         if (cache_hierarchy_->get_l3_mshr() != nullptr) {
             const auto &mshr_s = cache_hierarchy_->get_l3_mshr()->get_stats();       // L3 MSHR stats.
@@ -442,12 +558,24 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
     int64_t total_itlb_hits = 0;                                                    // Aggregate ITLB hits.
     int64_t total_itlb_misses = 0;                                                  // Aggregate ITLB misses.
     int64_t total_itlb_comp_misses = 0;                                             // Aggregate ITLB compulsory misses.
+    int64_t total_itlb_cold_misses = 0;                                             // Aggregate ITLB cold misses.
+    int64_t total_itlb_cap_misses = 0;                                              // Aggregate ITLB capacity misses.
     int64_t total_dtlb_hits = 0;                                                    // Aggregate DTLB hits.
     int64_t total_dtlb_misses = 0;                                                  // Aggregate DTLB misses.
     int64_t total_dtlb_comp_misses = 0;                                             // Aggregate DTLB compulsory misses.
+    int64_t total_dtlb_cold_misses = 0;                                             // Aggregate DTLB cold misses.
+    int64_t total_dtlb_cap_misses = 0;                                              // Aggregate DTLB capacity misses.
     int64_t total_l2tlb_hits = 0;                                                   // Aggregate L2TLB hits.
     int64_t total_l2tlb_misses = 0;                                                 // Aggregate L2TLB misses.
     int64_t total_l2tlb_comp_misses = 0;                                            // Aggregate L2TLB compulsory misses.
+    int64_t total_l2tlb_cold_misses = 0;                                            // Aggregate L2TLB cold misses.
+    int64_t total_l2tlb_cap_misses = 0;                                             // Aggregate L2TLB capacity misses.
+    // Aggregate count of sector block tag hits in L2 TLB.
+    int64_t total_l2tlb_sector_tag_hits = 0;
+    // Aggregate count of full sector block tag misses in L2 TLB.
+    int64_t total_l2tlb_sector_tag_misses = 0;
+    // Aggregate count of sub-entry invalid misses in L2 TLB.
+    int64_t total_l2tlb_sector_subentry_misses = 0;
 
     // Sum TLB statistics across all simulated CPU cores.
     for (unsigned int i = 0; i < knobs_.num_cores; ++i) {                           // Iterate cores.
@@ -455,16 +583,30 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
             total_itlb_hits += itlbs_[i]->get_stats()->get_metric(metric_name_t::HITS); // Sum hits.
             total_itlb_misses += itlbs_[i]->get_stats()->get_metric(metric_name_t::MISSES); // Sum misses.
             total_itlb_comp_misses += itlbs_[i]->get_stats()->get_metric(metric_name_t::COMPULSORY_MISSES); // Sum compulsory.
+            total_itlb_cold_misses += itlbs_[i]->get_stats()->get_metric(metric_name_t::COLD_MISSES); // Sum cold.
+            total_itlb_cap_misses += itlbs_[i]->get_stats()->get_metric(metric_name_t::CAPACITY_MISSES); // Sum capacity.
         }
         if (i < dtlbs_.size() && dtlbs_[i] != nullptr && dtlbs_[i]->get_stats() != nullptr) { // Check DTLB.
             total_dtlb_hits += dtlbs_[i]->get_stats()->get_metric(metric_name_t::HITS); // Sum hits.
             total_dtlb_misses += dtlbs_[i]->get_stats()->get_metric(metric_name_t::MISSES); // Sum misses.
             total_dtlb_comp_misses += dtlbs_[i]->get_stats()->get_metric(metric_name_t::COMPULSORY_MISSES); // Sum compulsory.
+            total_dtlb_cold_misses += dtlbs_[i]->get_stats()->get_metric(metric_name_t::COLD_MISSES); // Sum cold.
+            total_dtlb_cap_misses += dtlbs_[i]->get_stats()->get_metric(metric_name_t::CAPACITY_MISSES); // Sum capacity.
         }
         if (i < l2_tlbs_.size() && l2_tlbs_[i] != nullptr && l2_tlbs_[i]->get_stats() != nullptr) { // Check L2TLB.
             total_l2tlb_hits += l2_tlbs_[i]->get_stats()->get_metric(metric_name_t::HITS); // Sum hits.
             total_l2tlb_misses += l2_tlbs_[i]->get_stats()->get_metric(metric_name_t::MISSES); // Sum misses.
             total_l2tlb_comp_misses += l2_tlbs_[i]->get_stats()->get_metric(metric_name_t::COMPULSORY_MISSES); // Sum compulsory.
+            total_l2tlb_cold_misses += l2_tlbs_[i]->get_stats()->get_metric(metric_name_t::COLD_MISSES); // Sum cold.
+            total_l2tlb_cap_misses += l2_tlbs_[i]->get_stats()->get_metric(metric_name_t::CAPACITY_MISSES); // Sum capacity.
+            // Cast stats pointer to access extended TLB sector counters.
+            tlb_stats_t *ls = (tlb_stats_t *)l2_tlbs_[i]->get_stats();
+            // Aggregate sector block tag hits.
+            total_l2tlb_sector_tag_hits += ls->get_sector_tag_hits();
+            // Aggregate full sector block tag misses.
+            total_l2tlb_sector_tag_misses += ls->get_sector_tag_misses();
+            // Aggregate sub-entry invalid misses.
+            total_l2tlb_sector_subentry_misses += ls->get_sector_subentry_misses();
         }
     }
 
@@ -482,21 +624,33 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
     // Emit ITLB CSV statistics.
     os << "ITLB hits, " << total_itlb_hits << "\n";                                 // Output ITLB hits.
     os << "ITLB misses, " << total_itlb_misses << "\n";                             // Output ITLB misses.
+    os << "ITLB cold misses, " << total_itlb_cold_misses << "\n";                   // Output ITLB cold misses.
+    os << "ITLB capacity misses, " << total_itlb_cap_misses << "\n";               // Output ITLB capacity misses.
     os << "ITLB compulsory misses, " << total_itlb_comp_misses << "\n";             // Output ITLB compulsory misses.
     os << "ITLB miss rate, " << itlb_miss_rate << "\n";                             // Output ITLB miss rate.
 
     // Emit DTLB CSV statistics.
     os << "DTLB hits, " << total_dtlb_hits << "\n";                                 // Output DTLB hits.
     os << "DTLB misses, " << total_dtlb_misses << "\n";                             // Output DTLB misses.
+    os << "DTLB cold misses, " << total_dtlb_cold_misses << "\n";                   // Output DTLB cold misses.
+    os << "DTLB capacity misses, " << total_dtlb_cap_misses << "\n";               // Output DTLB capacity misses.
     os << "DTLB compulsory misses, " << total_dtlb_comp_misses << "\n";             // Output DTLB compulsory misses.
     os << "DTLB miss rate, " << dtlb_miss_rate << "\n";                             // Output DTLB miss rate.
 
     // Emit unified L2 TLB CSV statistics.
     os << "L2TLB hits, " << total_l2tlb_hits << "\n";                               // Output L2TLB hits.
     os << "L2TLB misses, " << total_l2tlb_misses << "\n";                           // Output L2TLB misses.
+    os << "L2TLB cold misses, " << total_l2tlb_cold_misses << "\n";                 // Output L2TLB cold misses.
+    os << "L2TLB capacity misses, " << total_l2tlb_cap_misses << "\n";             // Output L2TLB capacity misses.
     os << "L2TLB compulsory misses, " << total_l2tlb_comp_misses << "\n";           // Output L2TLB compulsory misses.
     os << "L2TLB miss rate, " << l2tlb_miss_rate << "\n";                           // Output L2TLB miss rate.
     os << "L2TLB sector size, " << knobs_.l2_tlb_sector_size << "\n";               // Output L2TLB sector size.
+    // Emit sector tag hits in CSV.
+    os << "L2TLB sector tag hits, " << total_l2tlb_sector_tag_hits << "\n";
+    // Emit full sector tag misses in CSV.
+    os << "L2TLB sector tag misses, " << total_l2tlb_sector_tag_misses << "\n";
+    // Emit sub-entry invalid misses in CSV.
+    os << "L2TLB sector subentry misses, " << total_l2tlb_sector_subentry_misses << "\n";
     os << "L2TLB total entries, " << knobs_.l2_tlb_entries << "\n";                 // Output total PTE entries.
     os << "L2TLB associativity, " << knobs_.l2_tlb_assoc << "\n";                   // Output L2TLB associativity.
     unsigned int l2_sets_stat = (knobs_.l2_tlb_sector_size > 0 && knobs_.l2_tlb_assoc > 0) // Calculate set count.
@@ -605,6 +759,17 @@ cpu_simulator_t::print_results()
                   << ", Geometry=" << l2_sets_disp << "x" << knobs_.l2_tlb_assoc << ") stats:\n"; // Output geometry.
         if (i < l2_tlbs_.size() && l2_tlbs_[i] != nullptr && l2_tlbs_[i]->get_stats() != nullptr) { // Check valid L2TLB.
             l2_tlbs_[i]->get_stats()->print_stats("    ");                                 // Print L2 TLB stats.
+            // Retrieve typed TLB stats for core L2 TLB.
+            tlb_stats_t *ls = (tlb_stats_t *)l2_tlbs_[i]->get_stats();
+            // If sector mode is active, display detailed sector breakdown.
+            if (knobs_.l2_tlb_sector_size > 1) {
+                // Print sector tag hits.
+                std::cerr << "      Sector tag hits:                 " << ls->get_sector_tag_hits() << "\n";
+                // Print full sector tag misses.
+                std::cerr << "      Sector tag misses:               " << ls->get_sector_tag_misses() << "\n";
+                // Print sub-entry invalid misses.
+                std::cerr << "      Sector sub-entry misses:         " << ls->get_sector_subentry_misses() << "\n";
+            }
         }
     }
 
