@@ -17,7 +17,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 # Set default simulator launcher path.
 DRRUN="${REPO_ROOT}/build/bin64/drrun"
 # Set default configuration file.
-CONFIG_FILE="${REPO_ROOT}/configs/o3_server.ini"
+CONFIG_FILE="${REPO_ROOT}/configs/base_server.ini"
 # Set default output directory for results and logs.
 OUT_DIR="${REPO_ROOT}/results"
 # Set default benchmark application (default: all).
