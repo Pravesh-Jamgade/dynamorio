@@ -1,23 +1,23 @@
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_default.ini -heartbeat_interval 100000 -stats_file results/stats_hello_default.log -- ./apps/hello
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server.ini -heartbeat_interval 100000 -stats_file results/stats_hello_server.log -- ./apps/hello
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_default.ini -heartbeat_interval 100000 -stats_file results/stats_btree_1k_100.log -- ./apps/BTree 1000 100
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_default.ini -heartbeat_interval 1000000 -stats_file results/stats_btree_10k_1k.log -- ./apps/BTree 10000 1000
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server.ini -heartbeat_interval 2000000 -stats_file results/stats_btree_100k_10k.log -- ./apps/BTree 100000 10000
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server.ini -sim_refs 50000000 -heartbeat_interval 5000000 -stats_file results/stats_btree_1m_100k.log -- ./apps/BTree 1000000 100000
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server.ini -sim_refs 50000000 -heartbeat_interval 10000000 -stats_file results/stats_btree_10m_1m.log -- ./apps/BTree 100000000 50000000 256
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server_sector4.ini -sim_refs 50000000 -heartbeat_interval 10000000 -stats_file results/stats_btree_10m_1m_sector4.log -- ./apps/BTree 100000000 50000000 256
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server_sector.ini -sim_refs 50000000 -heartbeat_interval 10000000 -stats_file results/stats_btree_10m_1m_sector8.log -- ./apps/BTree 100000000 50000000 256
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_default.ini -sim_refs 5000000 -heartbeat_interval 1000000 -stats_file results/stats_gups_256mb.log -- ./apps/gups 0
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_default.ini -sim_refs 10000000 -heartbeat_interval 2000000 -stats_file results/stats_gups_1gb_default.log -- ./apps/gups 1
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server.ini -sim_refs 10000000 -heartbeat_interval 2000000 -stats_file results/stats_gups_1gb_server.log -- ./apps/gups 1
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server.ini -sim_refs 20000000 -heartbeat_interval 5000000 -stats_file results/stats_gups_4gb_server.log -- ./apps/gups 4
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server.ini -sim_refs 30000000 -heartbeat_interval 5000000 -stats_file results/stats_gups_16gb_server.log -- ./apps/gups 16
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server.ini -sim_refs 50000000 -heartbeat_interval 10000000 -stats_file results/stats_gups_64gb_server.log -- ./apps/gups 64
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_default.ini -heartbeat_interval 200000 -stats_file results/stats_hashjoin_tiny.log -- ./apps/hashjoin/query10 murmur3 apps/hashjoin/tpch-dbgen-master/customer.tbl 150 apps/hashjoin/tpch-dbgen-master/orders.tbl 1500 17 1
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_default.ini -heartbeat_interval 1000000 -stats_file results/stats_hashjoin_small.log -- ./apps/hashjoin/query10 murmur3 apps/hashjoin/tpch-dbgen-master/customer.tbl 500 apps/hashjoin/tpch-dbgen-master/orders.tbl 5000 251 1
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server.ini -heartbeat_interval 2000000 -stats_file results/stats_hashjoin_medium.log -- ./apps/hashjoin/query10 murmur3 apps/hashjoin/tpch-dbgen-master/customer.tbl 1000 apps/hashjoin/tpch-dbgen-master/orders.tbl 10000 4093 1
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server.ini -heartbeat_interval 5000000 -stats_file results/stats_hashjoin_large.log -- ./apps/hashjoin/query10 murmur3 apps/hashjoin/tpch-dbgen-master/customer.tbl 1500 apps/hashjoin/tpch-dbgen-master/orders.tbl 15000 16381 1
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_default.ini -heartbeat_interval 500000 -stats_file results/stats_xsbench_tiny.log -- ./apps/XSBench -s small -g 100 -p 100 -l 100
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_default.ini -heartbeat_interval 2000000 -stats_file results/stats_xsbench_small.log -- ./apps/XSBench -s small -g 500 -p 500 -l 1000
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server.ini -heartbeat_interval 5000000 -stats_file results/stats_xsbench_medium.log -- ./apps/XSBench -s small -g 1000 -p 1000 -l 5000
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server.ini -sim_refs 50000000 -heartbeat_interval 10000000 -stats_file results/stats_xsbench_large.log -- ./apps/XSBench -s large -g 1000 -p 1000 -l 10000
+# Generated by scripts/generate_jobs.sh at 2026-12-16 19:57:18
+# Preset: smoke | Apps: hello,btree,gups,hashjoin,xsbench | Configs: configs/base.ini
+./build/bin64/drrun -t sim_base -simulator_type cpu -cpu_config configs/base.ini -heartbeat_interval 1000000 -stats_file results/stats_smoke_hello_sim_base.log -- ./apps/hello
+./build/bin64/drrun -t sim_base -simulator_type cpu -cpu_config configs/base.ini -heartbeat_interval 1000000 -stats_file results/stats_smoke_btree_sim_base.log -- ./apps/BTree 1000 100
+./build/bin64/drrun -t sim_base -simulator_type cpu -cpu_config configs/base.ini -sim_refs 5000000 -heartbeat_interval 1000000 -stats_file results/stats_smoke_gups_sim_base.log -- ./apps/gups 0
+./build/bin64/drrun -t sim_base -simulator_type cpu -cpu_config configs/base.ini -heartbeat_interval 1000000 -stats_file results/stats_smoke_hashjoin_sim_base.log -- ./apps/hashjoin/query10 murmur3 apps/hashjoin/tpch-dbgen-master/customer.tbl 150 apps/hashjoin/tpch-dbgen-master/orders.tbl 1500 17 1
+./build/bin64/drrun -t sim_base -simulator_type cpu -cpu_config configs/base.ini -heartbeat_interval 1000000 -stats_file results/stats_smoke_xsbench_sim_base.log -- ./apps/XSBench -s small -g 100 -p 100 -l 100
+
+# Appended by scripts/generate_jobs.sh at 2026-12-16 19:57:19
+# Preset: smoke | Apps: hello,btree,gups,hashjoin,xsbench | Configs: configs/base_server.ini
+./build/bin64/drrun -t sim_base_server -simulator_type cpu -cpu_config configs/base_server.ini -heartbeat_interval 1000000 -stats_file results/stats_smoke_hello_sim_base_server.log -- ./apps/hello
+./build/bin64/drrun -t sim_base_server -simulator_type cpu -cpu_config configs/base_server.ini -heartbeat_interval 1000000 -stats_file results/stats_smoke_btree_sim_base_server.log -- ./apps/BTree 1000 100
+./build/bin64/drrun -t sim_base_server -simulator_type cpu -cpu_config configs/base_server.ini -sim_refs 5000000 -heartbeat_interval 1000000 -stats_file results/stats_smoke_gups_sim_base_server.log -- ./apps/gups 0
+./build/bin64/drrun -t sim_base_server -simulator_type cpu -cpu_config configs/base_server.ini -heartbeat_interval 1000000 -stats_file results/stats_smoke_hashjoin_sim_base_server.log -- ./apps/hashjoin/query10 murmur3 apps/hashjoin/tpch-dbgen-master/customer.tbl 150 apps/hashjoin/tpch-dbgen-master/orders.tbl 1500 17 1
+./build/bin64/drrun -t sim_base_server -simulator_type cpu -cpu_config configs/base_server.ini -heartbeat_interval 1000000 -stats_file results/stats_smoke_xsbench_sim_base_server.log -- ./apps/XSBench -s small -g 100 -p 100 -l 100
+
+# Appended by scripts/generate_jobs.sh at 2026-12-16 19:57:19
+# Preset: smoke | Apps: hello,btree,gups,hashjoin,xsbench | Configs: configs/sector.ini
+./build/bin64/drrun -t sim_sector -simulator_type cpu -cpu_config configs/sector.ini -heartbeat_interval 1000000 -stats_file results/stats_smoke_hello_sim_sector.log -- ./apps/hello
+./build/bin64/drrun -t sim_sector -simulator_type cpu -cpu_config configs/sector.ini -heartbeat_interval 1000000 -stats_file results/stats_smoke_btree_sim_sector.log -- ./apps/BTree 1000 100
+./build/bin64/drrun -t sim_sector -simulator_type cpu -cpu_config configs/sector.ini -sim_refs 5000000 -heartbeat_interval 1000000 -stats_file results/stats_smoke_gups_sim_sector.log -- ./apps/gups 0
+./build/bin64/drrun -t sim_sector -simulator_type cpu -cpu_config configs/sector.ini -heartbeat_interval 1000000 -stats_file results/stats_smoke_hashjoin_sim_sector.log -- ./apps/hashjoin/query10 murmur3 apps/hashjoin/tpch-dbgen-master/customer.tbl 150 apps/hashjoin/tpch-dbgen-master/orders.tbl 1500 17 1
+./build/bin64/drrun -t sim_sector -simulator_type cpu -cpu_config configs/sector.ini -heartbeat_interval 1000000 -stats_file results/stats_smoke_xsbench_sim_sector.log -- ./apps/XSBench -s small -g 100 -p 100 -l 100
