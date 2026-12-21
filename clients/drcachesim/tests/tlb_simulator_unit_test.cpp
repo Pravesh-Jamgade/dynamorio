@@ -1657,9 +1657,9 @@ unit_test_sector_l2_tlb()
     assert(sim.process_memref(generate_mem_ref(0x612000, 0x612000, pid, 1, TRACE_TYPE_INSTR))); // Access invalid sibling 2.
     assert(l2_tlb->get_stats()->get_metric(metric_name_t::MISSES) == misses_before + 2); // Recorded 2nd miss!
 
-    // 4. Test Loading configs/o3_sector.ini via ini_config_t.
+    // 4. Test Loading configs/sector.ini via ini_config_t.
     ini_config_t sector_config;                                                     // Instantiate INI parser.
-    assert(sector_config.load("configs/o3_sector.ini"));                            // Load and parse o3_sector.ini.
+    assert(sector_config.load("configs/sector.ini"));                               // Load and parse sector.ini.
     cpu_simulator_knobs_t parsed_knobs;                                             // Simulator knobs destination.
     sector_config.apply_to_knobs(parsed_knobs);                                     // Apply configuration.
 

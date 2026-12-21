@@ -138,8 +138,8 @@ clients/drcachesim/simulator/cpu/
 - **Nested File Inclusion (`include = base.ini`)**: Child INI files inherit all baseline parameters and overwrite specific settings. Supports recursive nesting and circular include detection.
 - **Human-Readable Multipliers**: Accepts byte size strings such as `32KB`, `256KB`, `8MB`, `1GB`.
 - **CLI and Scripts**:
-  - Direct execution: `./bin/run_cpu_sim --config configs/o3_server.ini --trace <path>`
-  - Automated wrapper: `./build_from_config.sh --config configs/o3_server.ini --trace <path>`
+  - Config-driven build + job generation: `./build.sh --config configs/base_server.ini` (builds distinct `sim_base_server` tool + `bin/sim_base_server` + `jobs/jobfile_sim_base_server.txt`)
+  - Direct standalone execution: `./bin/sim_base_server --config configs/base_server.ini --trace <path>` (or `./bin/run_cpu_sim --config configs/base_server.ini --trace <path>`)
 
 ### 4.8 Sectored L2 TLB & Leaf Block Co-Allocation (`tlb_entry_t`, `page_table.cpp`)
 - **Configurable Sector Sizes ($S \in \{1, 2, 4, 8\}$)**:
@@ -203,7 +203,7 @@ To understand or extend the Out-of-Order CPU simulation engine, follow the **ins
    - **Constructor**: See lines `94–170` to understand how `page_table_walker_t`, `three_level_cache_t`, `itlbs_`, `dtlbs_`, `l2_tlbs_`, and `cores_` are wired together per core.
    - **`process_memref()`**: The top-level ingestion method invoked for every dynamic instruction and memory reference.
 2. [`ini_parser.cpp`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/cpu/ini_parser.cpp):
-   - Inspect `ini_config_t::apply_to_knobs()` to see how profiles (`o3_default.ini`, `o3_sector.ini`, `o3_server.ini`) configure microarchitectural parameters.
+   - Inspect `ini_config_t::apply_to_knobs()` to see how profiles (`base.ini`, `base_server.ini`, `sector.ini`) configure microarchitectural parameters.
 
 ### Layer 2: Out-of-Order Core Pipeline
 1. [`cpu_core.h`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/cpu/cpu_core.h) & [`cpu_core.cpp`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/cpu/cpu_core.cpp):
@@ -255,13 +255,16 @@ The unit test suite provides isolated, readable test scenarios for every mechani
 
 ### 6.0 Fast Build Instructions (1 Command)
 
-You can compile the simulator and all unit tests in parallel in under 3 seconds:
+You can compile a distinct simulator for any configuration and automatically generate its jobs, or run tests directly via [`build.sh`](file:///media/pravesh/Storage/code/dyn/dynamorio/build.sh):
 
 ```bash
+# Build a distinct named simulator for configs/sector.ini and generate its jobs:
+./build.sh --config configs/sector.ini
+
 # Build both bin/run_cpu_sim and bin/unit_tests:
 ./build.sh         # (or: make -j$(nproc))
 
-# Run the full unit test suite (13 tests):
+# Run the full unit test suite:
 ./build.sh test    # (or: make test)
 
 # Clean build artifacts:

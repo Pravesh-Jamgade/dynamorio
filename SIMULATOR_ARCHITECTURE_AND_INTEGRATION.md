@@ -27,7 +27,7 @@ flowchart TD
 
     subgraph Layer3["3. Analyzer Backend Process"]
         LAUNCHER["drmemtrace_launcher (Analyzer Driver)"]
-        INI["ini_config_t (INI Configuration Parser)\n- configs/o3_server.ini\n- configs/o3_server_sector.ini"]
+        INI["ini_config_t (INI Configuration Parser)\n- configs/base.ini\n- configs/base_server.ini\n- configs/sector.ini"]
         ANALYZER["analyzer_multi_t (Simulation Controller)"]
         PIPE -->|"Reads raw stream & decodes memref_t"| LAUNCHER
         INI -->|"Applies knobs (ROB, TLB, Cache, Latencies)"| ANALYZER
@@ -73,15 +73,15 @@ flowchart TD
 
 ## 2. End-to-End Execution Walkthrough
 
-When you invoke a simulation using `drrun`:
+When you build a distinct simulator with `./build.sh -c configs/sector.ini` and invoke a simulation using `drrun`:
 ```bash
-./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server_sector.ini -- ./apps/BTree 100000 10000
+./build/bin64/drrun -t sim_sector -simulator_type cpu -cpu_config configs/sector.ini -- ./apps/BTree 100000 10000
 ```
 
 The execution proceeds through the following sequential phases:
 
 ### Phase 1: Process Creation and JIT Instrumentation
-1. **Frontend Invocation**: `build/bin64/drrun` parses command-line flags. The `-t drmemtrace` argument instructs it to load the memory tracing client configuration from `build/drmemtrace.drrun64`.
+1. **Frontend Invocation**: `build/bin64/drrun` parses command-line flags. The `-t <tool_name>` argument (e.g. `-t sim_sector` built via `./build.sh -c configs/sector.ini`, or stock `-t drmemtrace`) loads its descriptor from `build/tools/<tool_name>.drrun64`.
 2. **Process Injection**: `drrun` launches the target application (`./apps/BTree`) in a paused state and injects the core runtime library `libdynamorio.so`.
 3. **Client Initialization**: `libdynamorio.so` initializes the client plugin `build/lib64/release/libdrmemtrace.so`.
 4. **Dynamic Basic-Block Instrumentation**: As the application executes native x86-64 code, DynamoRIO intercepts control flow and passes every basic block to `drmemtrace`'s instrumentation callback:
@@ -98,8 +98,8 @@ The execution proceeds through the following sequential phases:
 1. **CLI Ingestion**: `drmemtrace_launcher` initializes [`clients/drcachesim/analyzer_multi.cpp`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/analyzer_multi.cpp).
 2. **Option Routing**: The option `-simulator_type cpu` routes execution to the `CPU_SIMULATOR` branch.
 3. **Configuration Loading**: 
-   - [`ini_config_t::load()`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/cpu/ini_parser.cpp#L131-L220) loads `configs/o3_server_sector.ini`.
-   - It automatically resolves nested includes (`include = o3_default.ini`).
+   - [`ini_config_t::load()`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/cpu/ini_parser.cpp#L131-L220) loads `configs/sector.ini` (or `configs/base.ini`, `configs/base_server.ini`).
+   - It automatically resolves nested includes (`include = base.ini`).
    - If relative, it searches relative to the working directory, DynamoRIO root (`dr_root`), `/proc/self/exe`, and `REPO_ROOT`.
    - If the file cannot be opened, it emits a `FATAL ERROR` and aborts rather than falling back to incorrect defaults.
 4. **Knob Application**: `ini_parser.apply_to_knobs(knobs)` configures all hardware structures:
@@ -253,7 +253,7 @@ The cache hierarchy models realistic non-blocking caches, Miss Status Holding Re
 When simulation completes, [`cpu_simulator_t::print_csv_stats()`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/cpu/cpu_simulator.cpp#L320-L420) drains in-flight instructions and writes the structured metrics to the designated `-stats_file`:
 
 ```csv
-config_file, configs/o3_server_sector.ini
+config_file, configs/sector.ini
 commit_id, 3f3bf024a88da044521390ae74a448d7fff8ed3a
 num_cores, 1
 fetch_width, 8
@@ -371,4 +371,6 @@ duration, 00:24:18
 | **Hardware MMU** | [`clients/drcachesim/simulator/mmu/page_table_walker.cpp`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/mmu/page_table_walker.cpp) | 4-level radix PTW, Page Walk Cache, coupled L1D cache reads, and OS page fault penalty. |
 | **TLB Hierarchy** | [`clients/drcachesim/simulator/tlb.cpp`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/tlb.cpp) | L1 ITLB, L1 DTLB, and unified sectored L2 TLB (sector sizes 1, 2, 4, 8). |
 | **3-Level Cache** | [`clients/drcachesim/simulator/cpu/three_level_cache.cpp`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/cpu/three_level_cache.cpp) | Private L1I/L1D, unified L2, shared LLC, MSHR tables, and cache queues. |
-| **Job Dispatcher** | [`scripts/run_jobfile.sh`](file:///media/pravesh/Storage/code/dyn/dynamorio/scripts/run_jobfile.sh) | Concurrent process pooling, unique pipe names, working directory isolation, and result aggregation. |
+| **Build & Snapshot Script** | [`build.sh`](file:///media/pravesh/Storage/code/dyn/dynamorio/build.sh) | Builds distinct named simulator snapshots per INI config (`drrun -t sim_<cfg>` & `bin/sim_<cfg>`), apps, dataset, and tests, then generates jobs. |
+| **Job Generator** | [`scripts/generate_jobs.sh`](file:///media/pravesh/Storage/code/dyn/dynamorio/scripts/generate_jobs.sh) | Generates preset or custom experiment jobfiles in `jobs/` matching built simulator tools and INI configs. |
+| **Job Dispatcher** | [`scripts/run_jobs.sh`](file:///media/pravesh/Storage/code/dyn/dynamorio/scripts/run_jobs.sh) | Concurrent process pooling, unique pipe names, working directory isolation, and result aggregation. |

@@ -4,16 +4,16 @@ This directory contains benchmark workloads for architectural evaluation, stress
 
 ---
 
-## 1. Quick Compilation (`compile_apps.sh`)
+## 1. Quick Compilation (`build.sh apps`)
 
-Use [`apps/compile_apps.sh`](file:///media/pravesh/Storage/code/dyn/dynamorio/apps/compile_apps.sh) to compile all benchmark suites for the target host architecture:
+Use [`build.sh`](file:///media/pravesh/Storage/code/dyn/dynamorio/build.sh) to compile all benchmark suites for the target host architecture:
 
 ```bash
 # Compile natively for x86-64 (using host gcc):
-./apps/compile_apps.sh x86
+./build.sh apps x86
 
 # Clean all compiled binaries and temporary object files:
-./apps/compile_apps.sh clean
+./build.sh apps clean
 ```
 
 Executable binaries are generated at the root of [`apps/`](file:///media/pravesh/Storage/code/dyn/dynamorio/apps/):
@@ -25,20 +25,21 @@ Executable binaries are generated at the root of [`apps/`](file:///media/pravesh
 
 ---
 
-## 2. Automated Benchmark Runner (`run_benchmarks.sh`)
+## 2. Building Simulators & Running Benchmark Jobs
 
-An automated job runner is available at [`run_benchmarks.sh`](file:///media/pravesh/Storage/code/dyn/dynamorio/run_benchmarks.sh) (or [`scripts/run_benchmarks.sh`](file:///media/pravesh/Storage/code/dyn/dynamorio/scripts/run_benchmarks.sh)). It manages launcher paths, INI configuration profiles, periodic progress heartbeats, CSV statistics generation, and tabular comparison reports.
+Benchmark execution is driven by three root-level scripts (see [`scripts/README.md`](file:///media/pravesh/Storage/code/dyn/dynamorio/scripts/README.md) for full details):
 
-### Common Options:
-* `--app <name>`: `hello`, `btree`, `gups`, `hashjoin`, `xsbench`, or `all` (default: `all`)
-* `--mode <mode>`: `smoke` (fast test) or `large` (full memory footprint) (default: `smoke`)
-* `--config <file>`: INI configuration path (default: `configs/o3_server.ini`)
-* `--heartbeat <N>`: Instruction interval between progress heartbeats (default: `10000000`)
-* `--gups-mem <GB>`: Table size in GB for GUPS (e.g. `64` for 512GB RAM servers; `0` for 256MB smoke)
-* `--sim-refs <N>`: Limit maximum simulated memory references (useful for bounded large runs)
-* `--outdir <dir>`: Output directory for logs (default: `results/`)
-* `--dry-run`: Preview execution commands without launching
-* `--list`: List available benchmarks and their commands
+1. [`build.sh`](file:///media/pravesh/Storage/code/dyn/dynamorio/build.sh) — Builds a distinct named simulator for a given INI configuration (`configs/base.ini`, `configs/base_server.ini`, `configs/sector.ini`) and automatically generates its jobfile.
+2. [`generate_jobs.sh`](file:///media/pravesh/Storage/code/dyn/dynamorio/generate_jobs.sh) — Generates or customizes jobfiles in `jobs/` across presets (`smoke`, `large`, `30min`, `2hr`, `12hr`), apps, and configs.
+3. [`run_jobs.sh`](file:///media/pravesh/Storage/code/dyn/dynamorio/run_jobs.sh) — Executes any jobfile concurrently with `-n <workers>`, isolated IPC pipes, per-job console logs, and a comparative stats summary table.
+
+```bash
+# Build a distinct simulator for configs/base_server.ini and generate its smoke jobfile:
+./build.sh -c configs/base_server.ini --preset smoke
+
+# Run the generated jobs concurrently:
+./run_jobs.sh --file jobs/jobfile_sim_base_server.txt -n 4
+```
 
 ---
 
@@ -52,11 +53,12 @@ An automated job runner is available at [`run_benchmarks.sh`](file:///media/prav
   ```
 * **Under DynamoRIO O3 Simulator (Direct)**:
   ```bash
-  ./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server.ini -stats_file results/stats_hello.log -- ./apps/hello
+  ./build/bin64/drrun -t sim_base_server -simulator_type cpu -cpu_config configs/base_server.ini -stats_file results/stats_hello.log -- ./apps/hello
   ```
-* **Via Job Script**:
+* **Via Job Scripts**:
   ```bash
-  ./run_benchmarks.sh --app hello
+  ./generate_jobs.sh -c base_server -a hello -p smoke -o jobs/hello.txt
+  ./run_jobs.sh --file jobs/hello.txt
   ```
 
 ---
@@ -87,18 +89,20 @@ An automated job runner is available at [`run_benchmarks.sh`](file:///media/prav
 * **Under DynamoRIO O3 Simulator (Direct)**:
   ```bash
   # Smoke run:
-  ./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server.ini -stats_file results/stats_btree_smoke.log -- ./apps/BTree 1000 100
+  ./build/bin64/drrun -t sim_base_server -simulator_type cpu -cpu_config configs/base_server.ini -stats_file results/stats_btree_smoke.log -- ./apps/BTree 1000 100
 
   # Large Server run with 50M heartbeat:
-  ./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server.ini -heartbeat_interval 50000000 -stats_file results/stats_btree_large.log -- ./apps/BTree 200000000 200000000 256
+  ./build/bin64/drrun -t sim_base_server -simulator_type cpu -cpu_config configs/base_server.ini -heartbeat_interval 50000000 -stats_file results/stats_btree_large.log -- ./apps/BTree 200000000 200000000 256
   ```
-* **Via Job Script**:
+* **Via Job Scripts**:
   ```bash
   # Smoke run:
-  ./run_benchmarks.sh --app btree --mode smoke
+  ./generate_jobs.sh -c base_server -a btree -p smoke -o jobs/btree_smoke.txt
+  ./run_jobs.sh --file jobs/btree_smoke.txt
 
   # Large run:
-  ./run_benchmarks.sh --app btree --mode large
+  ./generate_jobs.sh -c base_server -a btree -p large -o jobs/btree_large.txt
+  ./run_jobs.sh --file jobs/btree_large.txt
   ```
 
 ---
@@ -121,28 +125,27 @@ An automated job runner is available at [`run_benchmarks.sh`](file:///media/prav
 * **Under DynamoRIO O3 Simulator (Direct)**:
   ```bash
   # 256 MB smoke run:
-  ./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server.ini -stats_file results/stats_gups_smoke.log -- ./apps/gups 0
+  ./build/bin64/drrun -t sim_base_server -simulator_type cpu -cpu_config configs/base_server.ini -stats_file results/stats_gups_smoke.log -- ./apps/gups 0
 
   # 64 GB server run (optionally bounded to 50M references):
-  ./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server.ini -sim_refs 50000000 -heartbeat_interval 5000000 -stats_file results/stats_gups_64gb.log -- ./apps/gups 64
+  ./build/bin64/drrun -t sim_base_server -simulator_type cpu -cpu_config configs/base_server.ini -sim_refs 50000000 -heartbeat_interval 5000000 -stats_file results/stats_gups_64gb.log -- ./apps/gups 64
   ```
-* **Via Job Script**:
+* **Via Job Scripts**:
   ```bash
   # Smoke run:
-  ./run_benchmarks.sh --app gups --mode smoke
-
-  # Server 64 GB run:
-  ./run_benchmarks.sh --app gups --mode large --gups-mem 64
+  ./generate_jobs.sh -c base_server -a gups -p smoke -o jobs/gups_smoke.txt
+  ./run_jobs.sh --file jobs/gups_smoke.txt
 
   # Server 64 GB run bounded to 20M references:
-  ./run_benchmarks.sh --app gups --mode large --gups-mem 64 --sim-refs 20000000 --heartbeat 2000000
+  ./generate_jobs.sh -c base_server -a gups -p large --gups-mem 64 --sim-refs 20000000 --heartbeat 2000000 -o jobs/gups_64gb.txt
+  ./run_jobs.sh --file jobs/gups_64gb.txt
   ```
 
 ---
 
 ### 3.4. HashJoin (`apps/hashjoin/query10`)
 * **Description**: Database relational hash join kernel (TPC-H Query 10). Builds an in-memory hash table on `customer.tbl` and probes it with streamed records from `orders.tbl`.
-* **Prerequisites**: Dataset files in `apps/hashjoin/tpch-dbgen-master/` (automatically built by `compile_apps.sh` or `run_benchmarks.sh`).
+* **Prerequisites**: Dataset files in `apps/hashjoin/tpch-dbgen-master/` (managed via `./build.sh dataset`, and checked automatically by `run_jobs.sh`).
 * **Arguments**:
   ```bash
   ./apps/hashjoin/query10 <hash_algo> <small_tbl> <small_rows> <large_tbl> <large_rows> <hash_table_size> <run_id>
@@ -161,15 +164,17 @@ An automated job runner is available at [`run_benchmarks.sh`](file:///media/prav
 * **Under DynamoRIO O3 Simulator (Direct)**:
   ```bash
   # Smoke run:
-  ./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server.ini -stats_file results/stats_hashjoin_smoke.log -- ./apps/hashjoin/query10 murmur3 apps/hashjoin/tpch-dbgen-master/customer.tbl 150 apps/hashjoin/tpch-dbgen-master/orders.tbl 1500 17 1
+  ./build/bin64/drrun -t sim_base_server -simulator_type cpu -cpu_config configs/base_server.ini -stats_file results/stats_hashjoin_smoke.log -- ./apps/hashjoin/query10 murmur3 apps/hashjoin/tpch-dbgen-master/customer.tbl 150 apps/hashjoin/tpch-dbgen-master/orders.tbl 1500 17 1
   ```
-* **Via Job Script**:
+* **Via Job Scripts**:
   ```bash
   # Smoke run:
-  ./run_benchmarks.sh --app hashjoin --mode smoke
+  ./generate_jobs.sh -c base_server -a hashjoin -p smoke -o jobs/hashjoin_smoke.txt
+  ./run_jobs.sh --file jobs/hashjoin_smoke.txt
 
   # Large run:
-  ./run_benchmarks.sh --app hashjoin --mode large
+  ./generate_jobs.sh -c base_server -a hashjoin -p large -o jobs/hashjoin_large.txt
+  ./run_jobs.sh --file jobs/hashjoin_large.txt
   ```
 
 ---
@@ -191,22 +196,24 @@ An automated job runner is available at [`run_benchmarks.sh`](file:///media/prav
 * **Under DynamoRIO O3 Simulator (Direct)**:
   ```bash
   # Smoke run:
-  ./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server.ini -stats_file results/stats_xsbench_smoke.log -- ./apps/XSBench -s small -g 100 -p 100 -l 100
+  ./build/bin64/drrun -t sim_base_server -simulator_type cpu -cpu_config configs/base_server.ini -stats_file results/stats_xsbench_smoke.log -- ./apps/XSBench -s small -g 100 -p 100 -l 100
   ```
-* **Via Job Script**:
+* **Via Job Scripts**:
   ```bash
   # Smoke run:
-  ./run_benchmarks.sh --app xsbench --mode smoke
+  ./generate_jobs.sh -c base_server -a xsbench -p smoke -o jobs/xsbench_smoke.txt
+  ./run_jobs.sh --file jobs/xsbench_smoke.txt
 
   # Large run:
-  ./run_benchmarks.sh --app xsbench --mode large
+  ./generate_jobs.sh -c base_server -a xsbench -p large -o jobs/xsbench_large.txt
+  ./run_jobs.sh --file jobs/xsbench_large.txt
   ```
 
 ---
 
 ## 4. Scraping CSV Metrics & Results
 
-All simulations emit structured CSV formatted statistics both to the terminal and to the file specified by `-stats_file` (default `results/stats_<app>_<mode>.log`).
+All simulations emit structured CSV formatted statistics both to the terminal and to the file specified by `-stats_file` (default `results/stats_<preset>_<app>_<sim>.log`).
 
 ### Scalar Metrics Format:
 ```csv
@@ -243,10 +250,10 @@ cpu0,ptw_level4, 0, 0, 0, 0, 2
 ### Parsing Metrics with Awk:
 ```bash
 # Extract IPC across all smoke benchmark runs:
-awk -F', *' '$1=="ipc" {print FILENAME, $2}' results/stats_*_smoke.log
+awk -F', *' '$1=="ipc" {print FILENAME, $2}' results/stats_smoke_*.log
 
 # Extract Page Table Walks:
-awk -F', *' '$1=="PTW walks" {print FILENAME, $2}' results/stats_*_smoke.log
+awk -F', *' '$1=="PTW walks" {print FILENAME, $2}' results/stats_smoke_*.log
 ```
 
 ---
@@ -300,7 +307,7 @@ int main() {
     -record_function "roi_begin|0" \
     -record_function "roi_end|0" \
     -simulator_type cpu \
-    -cpu_config configs/o3_server.ini \
+    -cpu_config configs/base_server.ini \
     -- ./my_app
   ```
 
@@ -341,7 +348,7 @@ int main() {
   ```
 * **Execution**: Run with standard `drrun` (no special flags required):
   ```bash
-  ./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/o3_server.ini -- ./my_app
+  ./build/bin64/drrun -t drmemtrace -simulator_type cpu -cpu_config configs/base_server.ini -- ./my_app
   ```
 
 ---
@@ -359,7 +366,7 @@ If you do not wish to modify application source code, specify instruction thresh
   -trace_after_instrs 100000000 \
   -trace_for_instrs 20000000 \
   -simulator_type cpu \
-  -cpu_config configs/o3_server.ini \
+  -cpu_config configs/base_server.ini \
   -stats_file results/stats_roi.log \
   -- ./apps/gups 1
 ```
@@ -392,7 +399,7 @@ Or via CLI symbol interception without editing source code:
 ./build/bin64/drrun -t drmemtrace \
   -record_function "btree_search|1&btree_insert|2" \
   -simulator_type cpu \
-  -cpu_config configs/o3_server.ini \
+  -cpu_config configs/base_server.ini \
   -- ./apps/BTree 100000 1000
 ```
 
