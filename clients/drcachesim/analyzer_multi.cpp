@@ -333,6 +333,9 @@ analyzer_multi_t::create_analysis_tool_from_options(const std::string &tool)
         if (op_smt_quantum.specified()) {
             knobs.smt_quantum = op_smt_quantum.get_value(); // Override SMT round-robin interleaving quantum.
         }
+        if (op_roi_mode.specified()) {
+            knobs.roi_mode = op_roi_mode.get_value(); // Override ROI gating mode (off, func, after_func).
+        }
         if (op_heartbeat_interval.specified()) {
             knobs.heartbeat_interval = op_heartbeat_interval.get_value(); // Override heartbeat interval.
         }

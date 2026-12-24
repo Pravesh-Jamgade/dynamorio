@@ -232,10 +232,66 @@ cpu_simulator_t::resolve_program_name(memref_pid_t pid) const
 bool
 cpu_simulator_t::dispatch_memref_direct(const memref_t &memref) const
 {
-    // Check if user specified a maximum reference limit and threshold reached.
+    // Stop immediately once the requested number of ROI/simulated references has been reached.
+    // Returning false with an empty error_string_ signals a clean early stop to analyzer_t.
     if (knobs_.sim_refs > 0 && total_simulated_refs_ >= knobs_.sim_refs) {
-        return true; // Ignore subsequent references once reference limit reached.
+        return false;
     }
+
+    // Always keep VMA maps refreshed on mapping syscalls, even while skipping pre-ROI setup.
+    if (memref.marker.type == TRACE_TYPE_MARKER) {
+        if (memref.marker.marker_type == TRACE_MARKER_TYPE_SYSCALL &&
+            vma_mmu_tracker_ != nullptr) {
+            vma_mmu_tracker_->on_syscall_marker(memref.marker.pid,
+                                                memref.marker.marker_value);
+        }
+        if (knobs_.roi_mode == "func" || knobs_.roi_mode == "after_func") {
+            if (memref.marker.marker_type == TRACE_MARKER_TYPE_FUNC_ID) {
+                last_func_was_syscall_[memref.marker.tid] =
+                    (memref.marker.marker_value >=
+                     static_cast<uintptr_t>(func_trace_t::TRACE_FUNC_ID_SYSCALL_BASE));
+            } else if (memref.marker.marker_type == TRACE_MARKER_TYPE_FUNC_RETADDR) {
+                auto sit = last_func_was_syscall_.find(memref.marker.tid);
+                if (sit == last_func_was_syscall_.end() || !sit->second) {
+                    ++roi_depth_by_tid_[memref.marker.tid];
+                    ++roi_entries_;
+                }
+            } else if (memref.marker.marker_type == TRACE_MARKER_TYPE_FUNC_RETVAL) {
+                auto sit = last_func_was_syscall_.find(memref.marker.tid);
+                bool is_sys = (sit != last_func_was_syscall_.end() && sit->second);
+                if (sit != last_func_was_syscall_.end()) {
+                    sit->second = false;
+                }
+                if (!is_sys) {
+                    auto it = roi_depth_by_tid_.find(memref.marker.tid);
+                    if (it != roi_depth_by_tid_.end() && it->second > 0) {
+                        --it->second;
+                    }
+                    if (knobs_.roi_mode == "after_func") {
+                        roi_barrier_passed_ = true;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    // Apply ROI gating when -roi_mode is "func" or "after_func".
+    if (knobs_.roi_mode == "func") {
+        auto it = roi_depth_by_tid_.find(memref.data.tid);
+        if (it == roi_depth_by_tid_.end() || it->second == 0) {
+            ++roi_skipped_refs_;
+            return true;
+        }
+        ++roi_active_refs_;
+    } else if (knobs_.roi_mode == "after_func") {
+        if (!roi_barrier_passed_) {
+            ++roi_skipped_refs_;
+            return true;
+        }
+        ++roi_active_refs_;
+    }
+
     ++total_simulated_refs_; // Increment total memory reference count.
 
     // Cache live program name while the process is still running.
@@ -252,14 +308,6 @@ cpu_simulator_t::dispatch_memref_direct(const memref_t &memref) const
             last_heartbeat_instrs_ = total_simulated_instrs_; // Record last heartbeat marker.
             print_heartbeat(total_simulated_instrs_);         // Print progress heartbeat to std::cerr.
         }
-    }
-
-    // Track VMA-modifying system calls so online /proc/<pid>/maps snapshots stay fresh.
-    if (memref.marker.type == TRACE_TYPE_MARKER &&
-        memref.marker.marker_type == TRACE_MARKER_TYPE_SYSCALL &&
-        vma_mmu_tracker_ != nullptr) {
-        vma_mmu_tracker_->on_syscall_marker(memref.marker.pid,
-                                            memref.marker.marker_value);
     }
 
     // Identify target CPU core index based on thread ID.
@@ -334,7 +382,7 @@ cpu_simulator_t::process_memref(const memref_t &memref)
         return dispatch_memref_direct(memref);
     }
     if (knobs_.sim_refs > 0 && total_simulated_refs_ >= knobs_.sim_refs) {
-        return true;
+        return false;
     }
 
     memref_tid_t tid = memref.data.tid;
@@ -583,6 +631,10 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
     os << "dram_latency, " << knobs_.dram_latency << "\n";
     os << "page_fault_penalty, " << knobs_.page_fault_penalty << "\n";
     os << "fast_timing, " << (knobs_.fast_timing ? 1 : 0) << "\n";
+    os << "roi_mode, " << knobs_.roi_mode << "\n";
+    os << "roi_entries, " << roi_entries_ << "\n";
+    os << "roi_skipped_refs, " << roi_skipped_refs_ << "\n";
+    os << "roi_active_refs, " << roi_active_refs_ << "\n";
     os << "sim_refs, " << knobs_.sim_refs << "\n";
     os << "heartbeat_interval, " << knobs_.heartbeat_interval << "\n";
     // Separate configuration metadata block from runtime performance statistics.

@@ -63,6 +63,9 @@ Job Generation Options (forwarded to scripts/generate_jobs.sh):
   --heartbeat <N>               Override -heartbeat_interval
   --gups-mem <GB>               Override GUPS memory size in GB
   --fast-timing                 Enable -fast_timing in generated jobs
+  --roi / --no-roi              Enable (default) or disable per-app CLI symbol ROI interception
+  --roi-funcs "<spec>"          Override -record_function symbol list (e.g. "find_leaf|3&insert|3")
+  --roi-mode <func|after_func>  Override -roi_mode when using --roi-funcs
   --smt-apps "<mix1>,<mix2>"    Live multi-programmed SMT app mixes joined with '+'
   --smt-traces "<t1+t2>,..."    Offline ChampSim SMT trace mixes joined with '+'
   --smt-quantum <N>             Instructions per program per SMT turn (default: 4)
@@ -613,11 +616,11 @@ while [[ $# -gt 0 ]]; do
             OUT_JOBFILE="$2"
             shift 2
             ;;
-        -p|--preset|-a|--apps|--results-dir|--sim-refs|--exit-after|--heartbeat|--gups-mem|--smt-apps|--smt-traces|--smt-quantum|--max-instrs|--extra-dr-args)
+        -p|--preset|-a|--apps|--results-dir|--sim-refs|--exit-after|--heartbeat|--gups-mem|--roi-funcs|--roi-mode|--smt-apps|--smt-traces|--smt-quantum|--max-instrs|--extra-dr-args)
             JOB_GEN_ARGS+=("$1" "$2")
             shift 2
             ;;
-        --fast-timing)
+        --fast-timing|--roi|--no-roi)
             JOB_GEN_ARGS+=("$1")
             shift
             ;;

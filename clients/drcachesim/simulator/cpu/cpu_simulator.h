@@ -121,6 +121,7 @@ struct cpu_simulator_knobs_t {
         , commit_id("")                         // Git commit ID / hash of the codebase.
         , fast_timing(false)                    // Default false: full cycle-by-cycle OoO event loop.
         , smt_quantum(0)                        // Default 0: direct pass-through; >0 enables SMT interleaving.
+        , roi_mode("off")                       // ROI gating mode: "off", "func", or "after_func".
     {
     }
 
@@ -177,6 +178,7 @@ struct cpu_simulator_knobs_t {
     std::string commit_id;                      // Git commit ID / hash of the codebase.
     bool fast_timing;                           // Enable fast analytical queuing timing engine.
     uint64_t smt_quantum;                       // Instructions per thread per SMT round-robin turn (0 = pass-through).
+    std::string roi_mode;                       // ROI gating mode: "off", "func", or "after_func".
 };
 
 /**
@@ -375,6 +377,12 @@ private:
     mutable std::vector<memref_tid_t> smt_tid_order_;         // Round-robin TID order for SMT interleaving.
     mutable size_t smt_rr_idx_ = 0;                           // Round-robin cursor.
     uint64_t reported_smt_quantum_ = 0;                       // Effective SMT quantum for CSV reporting.
+    mutable std::unordered_map<memref_tid_t, uint64_t> roi_depth_by_tid_; // Active -record_function call depth per TID.
+    mutable std::unordered_map<memref_tid_t, bool> last_func_was_syscall_; // Guards against syscall FUNC_RETVAL markers.
+    mutable bool roi_barrier_passed_ = false;                 // True after first -record_function return (after_func mode).
+    mutable uint64_t roi_entries_ = 0;                        // Number of ROI function entries observed.
+    mutable uint64_t roi_skipped_refs_ = 0;                   // Non-marker refs skipped outside ROI.
+    mutable uint64_t roi_active_refs_ = 0;                    // Non-marker refs simulated inside ROI.
 };
 
 } // namespace drmemtrace

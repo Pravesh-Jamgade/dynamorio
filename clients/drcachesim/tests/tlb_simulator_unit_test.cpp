@@ -2192,6 +2192,120 @@ unit_test_smt_multiprogrammed()
     assert(csv_str.find("202, prog_B,") != std::string::npos);
 }
 
+// Test 19: CLI Function-Interception ROI Gating (-roi_mode func and after_func).
+static void
+unit_test_roi_gating()
+{
+    auto make_marker = [](memref_pid_t pid, memref_tid_t tid,
+                          trace_marker_type_t mtype, uintptr_t val) {
+        memref_t m = {};
+        m.marker.type = TRACE_TYPE_MARKER;
+        m.marker.pid = pid;
+        m.marker.tid = tid;
+        m.marker.marker_type = mtype;
+        m.marker.marker_value = val;
+        return m;
+    };
+
+    // Case 1: roi_mode = "func" (including nested recursive entry + syscall RETVAL guard).
+    {
+        cpu_simulator_knobs_t knobs;
+        knobs.num_cores = 1;
+        knobs.roi_mode = "func";
+        knobs.enable_wrong_path = false;
+        cpu_simulator_t sim(knobs);
+
+        // Pre-ROI refs (2 refs) -> must be skipped.
+        assert(sim.process_memref(generate_mem_ref(0x1000, 0x400000, 10, 10, TRACE_TYPE_INSTR)));
+        assert(sim.process_memref(generate_mem_ref(0x2000, 0x400000, 10, 10, TRACE_TYPE_READ)));
+
+        // Syscall FUNC_ID + FUNC_RETVAL must NOT interfere with ROI state.
+        assert(sim.process_memref(make_marker(
+            10, 10, TRACE_MARKER_TYPE_FUNC_ID,
+            static_cast<uintptr_t>(func_trace_t::TRACE_FUNC_ID_SYSCALL_BASE) + 9)));
+        assert(sim.process_memref(make_marker(10, 10, TRACE_MARKER_TYPE_FUNC_RETVAL, 0)));
+
+        // Enter ROI function (depth 0 -> 1).
+        assert(sim.process_memref(make_marker(10, 10, TRACE_MARKER_TYPE_FUNC_ID, 0)));
+        assert(sim.process_memref(make_marker(10, 10, TRACE_MARKER_TYPE_FUNC_RETADDR, 0x400100)));
+
+        // Active ROI refs (2 refs).
+        assert(sim.process_memref(generate_mem_ref(0x3000, 0x400200, 10, 10, TRACE_TYPE_INSTR)));
+        assert(sim.process_memref(generate_mem_ref(0x4000, 0x400200, 10, 10, TRACE_TYPE_READ)));
+
+        // Nested recursive entry (depth 1 -> 2), active ref (1 ref), inner exit (depth 2 -> 1).
+        assert(sim.process_memref(make_marker(10, 10, TRACE_MARKER_TYPE_FUNC_ID, 0)));
+        assert(sim.process_memref(make_marker(10, 10, TRACE_MARKER_TYPE_FUNC_RETADDR, 0x400210)));
+        assert(sim.process_memref(generate_mem_ref(0x5000, 0x400204, 10, 10, TRACE_TYPE_INSTR)));
+        assert(sim.process_memref(make_marker(10, 10, TRACE_MARKER_TYPE_FUNC_ID, 0)));
+        assert(sim.process_memref(make_marker(10, 10, TRACE_MARKER_TYPE_FUNC_RETVAL, 0)));
+
+        // Still inside outer ROI (depth 1) -> active (1 ref).
+        assert(sim.process_memref(generate_mem_ref(0x6000, 0x400208, 10, 10, TRACE_TYPE_INSTR)));
+
+        // Outer exit (depth 1 -> 0).
+        assert(sim.process_memref(make_marker(10, 10, TRACE_MARKER_TYPE_FUNC_ID, 0)));
+        assert(sim.process_memref(make_marker(10, 10, TRACE_MARKER_TYPE_FUNC_RETVAL, 0)));
+
+        // Post-ROI ref (1 ref) -> must be skipped.
+        assert(sim.process_memref(generate_mem_ref(0x7000, 0x400300, 10, 10, TRACE_TYPE_INSTR)));
+
+        cpu_core_t *core = sim.get_core(0);
+        assert(core != nullptr);
+        core->flush_and_drain_pipeline();
+        assert(core->get_pid_stats().at(10).instructions_fetched == 3);
+        assert(core->total_instructions_retired() == 4);
+
+        std::ostringstream csv_out;
+        sim.print_csv_stats(csv_out);
+        std::string csv = csv_out.str();
+        assert(csv.find("roi_mode, func") != std::string::npos);
+        assert(csv.find("roi_entries, 2") != std::string::npos);
+        assert(csv.find("roi_skipped_refs, 3") != std::string::npos);
+        assert(csv.find("roi_active_refs, 4") != std::string::npos);
+    }
+
+    // Case 2: roi_mode = "after_func" with sim_refs cap inside ROI.
+    {
+        cpu_simulator_knobs_t knobs;
+        knobs.num_cores = 1;
+        knobs.roi_mode = "after_func";
+        knobs.sim_refs = 2;
+        knobs.enable_wrong_path = false;
+        cpu_simulator_t sim(knobs);
+
+        // Pre-barrier init refs (2 refs) -> skipped.
+        assert(sim.process_memref(generate_mem_ref(0x1000, 0x500000, 20, 20, TRACE_TYPE_INSTR)));
+        assert(sim.process_memref(generate_mem_ref(0x2000, 0x500000, 20, 20, TRACE_TYPE_WRITE)));
+
+        // Barrier function enters (still skipped while inside barrier) and returns (opens ROI).
+        assert(sim.process_memref(make_marker(20, 20, TRACE_MARKER_TYPE_FUNC_ID, 0)));
+        assert(sim.process_memref(make_marker(20, 20, TRACE_MARKER_TYPE_FUNC_RETADDR, 0x500020)));
+        assert(sim.process_memref(generate_mem_ref(0x3000, 0x500024, 20, 20, TRACE_TYPE_INSTR)));
+        assert(sim.process_memref(make_marker(20, 20, TRACE_MARKER_TYPE_FUNC_ID, 0)));
+        assert(sim.process_memref(make_marker(20, 20, TRACE_MARKER_TYPE_FUNC_RETVAL, 1)));
+
+        // Post-barrier ROI refs (3 provided, but sim_refs=2 stops cleanly with empty error on 3rd).
+        assert(sim.process_memref(generate_mem_ref(0x4000, 0x500100, 20, 20, TRACE_TYPE_INSTR)));
+        assert(sim.process_memref(generate_mem_ref(0x5000, 0x500104, 20, 20, TRACE_TYPE_INSTR)));
+        assert(!sim.process_memref(generate_mem_ref(0x6000, 0x500108, 20, 20, TRACE_TYPE_INSTR)));
+        assert(sim.get_error_string().empty());
+
+        cpu_core_t *core = sim.get_core(0);
+        assert(core != nullptr);
+        core->flush_and_drain_pipeline();
+        assert(core->total_instructions_retired() == 2);
+
+        std::ostringstream csv_out;
+        sim.print_csv_stats(csv_out);
+        std::string csv = csv_out.str();
+        assert(csv.find("roi_mode, after_func") != std::string::npos);
+        assert(csv.find("roi_entries, 1") != std::string::npos);
+        assert(csv.find("roi_skipped_refs, 3") != std::string::npos);
+        assert(csv.find("roi_active_refs, 2") != std::string::npos);
+    }
+}
+
 // Entry point for all TLB simulator unit tests.
 void
 unit_test_tlb_simulator(const std::string &testdir)
@@ -2238,6 +2352,8 @@ unit_test_tlb_simulator(const std::string &testdir)
     unit_test_vma_mmu_stats();
     // Run Multi-Programmed Single-Core SMT Resource Sharing & Isolation unit test.
     unit_test_smt_multiprogrammed();
+    // Run CLI Function-Interception ROI Gating (-roi_mode func / after_func) unit test.
+    unit_test_roi_gating();
 }
 
 } // namespace drmemtrace

@@ -24,6 +24,9 @@ EXIT_AFTER_OVERRIDE=""
 HEARTBEAT_OVERRIDE=""
 GUPS_MEM_OVERRIDE=""
 FAST_TIMING=0
+USE_ROI=1
+ROI_FUNCS_OVERRIDE=""
+ROI_MODE_OVERRIDE=""
 EXTRA_DR_ARGS=""
 SMT_APPS_SPEC=""
 SMT_TRACES_SPEC=""
@@ -58,6 +61,15 @@ Options:
   --heartbeat <N>                 Override -heartbeat_interval
   --gups-mem <GB>                 Override GUPS table size in GB (0 = 256MB)
   --fast-timing                   Include -fast_timing flag in generated commands
+  --roi                           Enable per-app CLI symbol ROI interception (default: ON):
+                                    hello:    -record_function "main|0" -roi_mode func
+                                    btree:    -record_function "next|0" -roi_mode after_func
+                                    gups:     -record_function "HPCC_starts|1" -roi_mode after_func
+                                    hashjoin: -record_function "verify|3" -roi_mode func
+                                    xsbench:  -record_function "calculate_macro_xs|0" -roi_mode func
+  --no-roi                        Disable ROI symbol interception (simulate entire program)
+  --roi-funcs "<spec>"            Override -record_function spec (e.g. "find_leaf|3&insert|3")
+  --roi-mode <func|after_func>    Override -roi_mode when using --roi-funcs (default: func)
   --smt-apps "<mix1>,<mix2>"      Live multi-programmed SMT app mixes joined with '+'
                                   (e.g. "btree+xsbench,btree+gups") run on 1 shared core via drrun
   --smt-traces "<t1+t2>,<t3+t4>"  Offline ChampSim SMT trace mixes joined with '+'
@@ -115,12 +127,12 @@ list_all() {
     done
 
     echo ""
-    echo "Available Benchmarks:"
-    echo "  - hello     Minimal sanity check binary (apps/hello)"
-    echo "  - btree     B+ Tree pointer-chasing traversal (apps/BTree)"
-    echo "  - gups      Random memory updates / TLB stressor (apps/gups)"
-    echo "  - hashjoin  TPC-H Query 10 relational hash join (apps/hashjoin/query10)"
-    echo "  - xsbench   Monte Carlo neutron cross-section lookup (apps/XSBench)"
+    echo "Available Benchmarks (with default CLI ROI symbol interception):"
+    echo "  - hello     Minimal sanity check binary (apps/hello)               [ROI: main|0 (func)]"
+    echo "  - btree     B+ Tree pointer-chasing traversal (apps/BTree)         [ROI: next|0 (after_func)]"
+    echo "  - gups      Random memory updates / TLB stressor (apps/gups)       [ROI: HPCC_starts|1 (after_func)]"
+    echo "  - hashjoin  TPC-H Query 10 relational hash join (apps/hashjoin)    [ROI: verify|3 (func)]"
+    echo "  - xsbench   Monte Carlo neutron cross-section lookup (apps/XSBench)[ROI: calculate_macro_xs|0 (func)]"
 
     echo ""
     echo "Available Presets:"
@@ -180,6 +192,24 @@ while [[ $# -gt 0 ]]; do
         --fast-timing)
             FAST_TIMING=1
             shift
+            ;;
+        --roi)
+            USE_ROI=1
+            shift
+            ;;
+        --no-roi)
+            USE_ROI=0
+            shift
+            ;;
+        --roi-funcs)
+            ROI_FUNCS_OVERRIDE="$2"
+            USE_ROI=1
+            shift 2
+            ;;
+        --roi-mode)
+            ROI_MODE_OVERRIDE="$2"
+            USE_ROI=1
+            shift 2
             ;;
         --smt-apps)
             SMT_APPS_SPEC="$(echo "$2" | tr '[:upper:]' '[:lower:]')"
@@ -363,7 +393,11 @@ get_app_cmd() {
             ;;
         hashjoin)
             if [[ "$preset" == "smoke" ]]; then
-                echo "./apps/hashjoin/query10 murmur3 apps/hashjoin/tpch-dbgen-master/customer.tbl 150 apps/hashjoin/tpch-dbgen-master/orders.tbl 1500 17 1"
+                if [[ -f "apps/hashjoin/tpch-dbgen-master/customer_smoke.tbl" && -f "apps/hashjoin/tpch-dbgen-master/orders_smoke.tbl" ]]; then
+                    echo "./apps/hashjoin/query10 murmur3 apps/hashjoin/tpch-dbgen-master/customer_smoke.tbl 150 apps/hashjoin/tpch-dbgen-master/orders_smoke.tbl 1500 17 1"
+                else
+                    echo "./apps/hashjoin/query10 murmur3 apps/hashjoin/tpch-dbgen-master/customer.tbl 150 apps/hashjoin/tpch-dbgen-master/orders.tbl 1500 17 1"
+                fi
             else
                 echo "./apps/hashjoin/query10 murmur3 apps/hashjoin/tpch-dbgen-master/customer.tbl 7500000 apps/hashjoin/tpch-dbgen-master/orders.tbl 75000000 8388607 1"
             fi
@@ -374,6 +408,23 @@ get_app_cmd() {
                 *)     echo "./apps/XSBench -s XL -l 34 -p 500000" ;;
             esac
             ;;
+    esac
+}
+
+# Resolve verified CLI symbol interception ROI flags per benchmark (no app source edits needed).
+get_app_roi_flags() {
+    local app="$1"
+    if [[ -n "$ROI_FUNCS_OVERRIDE" ]]; then
+        local rmode="${ROI_MODE_OVERRIDE:-func}"
+        echo "-record_function \"${ROI_FUNCS_OVERRIDE}\" -roi_mode ${rmode}"
+        return 0
+    fi
+    case "$app" in
+        hello)    echo '-record_function "main|0" -roi_mode func' ;;
+        btree)    echo '-record_function "next|0" -roi_mode after_func' ;;
+        gups)     echo '-record_function "HPCC_starts|1" -roi_mode after_func' ;;
+        hashjoin) echo '-record_function "verify|3" -roi_mode func' ;;
+        xsbench)  echo '-record_function "calculate_macro_xs|0" -roi_mode func' ;;
     esac
 }
 
@@ -420,12 +471,21 @@ for cfg in "${CONFIG_LIST[@]}"; do
             fi
 
             exit_after="${EXIT_AFTER_OVERRIDE:-$DEFAULT_EXIT_AFTER}"
+            # When ROI gating is active, do not auto-attach -exit_after_tracing because
+            # it counts pre-ROI setup refs and could terminate the app before ROI runs;
+            # -sim_refs stops simulation and terminates the app cleanly once ROI refs complete.
+            if [[ $USE_ROI -eq 1 && -z "$EXIT_AFTER_OVERRIDE" ]]; then
+                exit_after="0"
+            fi
             heartbeat="${HEARTBEAT_OVERRIDE:-$DEFAULT_HEARTBEAT}"
             stats_file="${RESULTS_DIR}/stats_${PRESET}_${app}_${exp_label}.log"
 
             cmd="./build/bin64/drrun -t ${tool_name}"
             if [[ "$exit_after" != "0" && -n "$exit_after" ]]; then
                 cmd+=" -exit_after_tracing ${exit_after}"
+            fi
+            if [[ $USE_ROI -eq 1 ]]; then
+                cmd+=" $(get_app_roi_flags "$app")"
             fi
             cmd+=" -simulator_type cpu -cpu_config ${cfg}"
             if [[ "$sim_refs" != "0" && -n "$sim_refs" ]]; then
@@ -481,6 +541,12 @@ for cfg in "${CONFIG_LIST[@]}"; do
                 sim_refs="10000000"
             fi
             exit_after="${EXIT_AFTER_OVERRIDE:-$DEFAULT_EXIT_AFTER}"
+            # When ROI gating is active, do not auto-attach -exit_after_tracing because
+            # it counts pre-ROI setup refs and could terminate the app before ROI runs;
+            # -sim_refs stops simulation and terminates the app cleanly once ROI refs complete.
+            if [[ $USE_ROI -eq 1 && -z "$EXIT_AFTER_OVERRIDE" ]]; then
+                exit_after="0"
+            fi
             heartbeat="${HEARTBEAT_OVERRIDE:-$DEFAULT_HEARTBEAT}"
             stats_file="${RESULTS_DIR}/stats_smt_${PRESET}_${mix_label}_${exp_label}.log"
 

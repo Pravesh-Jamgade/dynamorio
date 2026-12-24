@@ -168,6 +168,7 @@ extern dynamorio::droption::droption_t<uint64_t> op_page_fault_penalty; // OS de
 extern dynamorio::droption::droption_t<std::string> op_cpu_config;
 extern dynamorio::droption::droption_t<bool> op_fast_timing;         // Fast analytical queuing performance model.
 extern dynamorio::droption::droption_t<uint64_t> op_smt_quantum;     // SMT interleaving quantum in instructions (0 = off).
+extern dynamorio::droption::droption_t<std::string> op_roi_mode;     // ROI gating mode: off, func, after_func.
 extern dynamorio::droption::droption_t<uint64_t> op_heartbeat_interval; // Heartbeat interval in instructions.
 extern dynamorio::droption::droption_t<std::string> op_stats_file;      // CSV stats output log filename.
 extern dynamorio::droption::droption_t<std::string> op_tool;

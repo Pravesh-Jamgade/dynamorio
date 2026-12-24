@@ -2329,9 +2329,8 @@ drmemtrace_client_main(client_id_t id, int argc, const char *argv[])
     } else if (op_offline.get_value() && op_outdir.get_value().empty()) {
         FATAL("Usage error: outdir is required\nUsage:\n%s",
               droption_parser_t::usage_short(DROPTION_SCOPE_ALL).c_str());
-    } else if (!op_offline.get_value() &&
-               (op_record_heap.get_value() || !op_record_function.get_value().empty())) {
-        FATAL("Usage error: function recording is only supported for -offline\n");
+    } else if (!op_offline.get_value() && op_record_heap.get_value()) {
+        FATAL("Usage error: heap function recording is only supported for -offline\n");
     }
     if (op_L0_filter_until_instrs.get_value()) {
         if (!op_L0D_filter.get_value() && !op_L0I_filter.get_value()) {
@@ -2429,7 +2428,7 @@ drmemtrace_client_main(client_id_t id, int argc, const char *argv[])
             NOTIFY(1, "Failed to maximize pipe buffer: performance may suffer.\n");
     }
 
-    if (op_offline.get_value() &&
+    if ((op_offline.get_value() || !op_record_function.get_value().empty()) &&
         !func_trace_init(append_marker_seg_base, file_ops_func.write_file,
                          funclist_file)) {
         FATAL("Failed to initialized function tracing.\n");

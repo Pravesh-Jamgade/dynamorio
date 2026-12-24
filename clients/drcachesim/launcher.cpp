@@ -405,18 +405,32 @@ _tmain(int argc, const TCHAR *targv[])
             NOTIFY(1, "INFO", "failed to wait for app: %d\n", errcode);
         errcode = dr_inject_process_exit(inject_data, false /*don't kill process*/);
 #else
-#    ifndef NDEBUG
-        pid_t result =
-#    endif
-            waitpid(child, &errcode, 0);
-        assert(result == child);
-#endif
-
-        if (!op_offline.get_value()) { // Skipping for offline to match UNIX.
-            // XXX: we may want a prefix on our output
-            std::cerr << "---- <application exited with code " << errcode << "> ----"
-                      << std::endl;
+        pid_t wres = waitpid(child, &errcode, WNOHANG);
+        if (wres == 0) {
+            // Analyzer stopped early (e.g., -sim_refs limit reached) while the traced
+            // child is still blocked in a pipe write under DynamoRIO (which defers SIGTERM).
+            // Use SIGKILL so the child terminates immediately without hanging or printing
+            // broken-pipe errors, then write full stats and exit cleanly.
+            kill(child, SIGKILL);
+            wres = waitpid(child, &errcode, 0);
+            assert(wres == child);
+            errcode = 0;
+            if (!op_offline.get_value()) {
+                std::cerr << "---- <simulation stopped early at sim_refs limit> ----"
+                          << std::endl;
+            }
+        } else {
+            if (wres != child) {
+                wres = waitpid(child, &errcode, 0);
+                assert(wres == child);
+            }
+            if (!op_offline.get_value()) { // Skipping for offline to match UNIX.
+                // XXX: we may want a prefix on our output
+                std::cerr << "---- <application exited with code " << errcode << "> ----"
+                          << std::endl;
+            }
         }
+#endif
     } else
         errcode = 0;
 

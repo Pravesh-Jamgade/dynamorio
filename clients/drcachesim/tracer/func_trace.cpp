@@ -321,7 +321,8 @@ instru_funcs_module_load(void *drcontext, const module_data_t *mod, bool loaded)
         }
         NULL_TERMINATE_BUFFER(qual);
         size_t sz = strlen(qual);
-        if (write_file_func(funclist_fd, qual, sz) != static_cast<ssize_t>(sz))
+        if (funclist_fd != INVALID_FILE && write_file_func != nullptr &&
+            write_file_func(funclist_fd, qual, sz) != static_cast<ssize_t>(sz))
             NOTIFY(0, "Failed to write to funclist file\n");
     }
     dr_mutex_unlock(funcs_wrapped_lock);
@@ -425,9 +426,9 @@ func_trace_init(func_trace_append_entry_vec_t append_entry_vec_,
                 ssize_t (*write_file)(file_t file, const void *data, size_t count),
                 file_t funclist_file)
 {
-    // i#6376: Online is not supported as we have no mechanism to pass the funclist_file
-    // data to the simulator.
-    if (!op_offline.get_value())
+    // Allow -record_function in online mode (funclist_file may be INVALID_FILE)
+    // so online simulators can gate ROI on TRACE_MARKER_TYPE_FUNC_* markers.
+    if (!op_offline.get_value() && op_record_function.get_value().empty())
         return false;
 
     if (append_entry_vec_ == NULL)
