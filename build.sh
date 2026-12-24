@@ -54,7 +54,7 @@ Config-Driven Build Options:
   --no-standalone               Skip building standalone bin/<sim_name> (build drrun tool only)
 
 Job Generation Options (forwarded to scripts/generate_jobs.sh):
-  -p, --preset <name>           Workload preset: smoke (default), large, 30min, 2hr, 12hr
+  -p, --preset <name>           Workload preset: smoke (default), 500M, 1B, 2B, 5B, 10B, 20B, 30B
   -a, --apps <list>             Comma-separated apps: hello,btree,gups,hashjoin,xsbench,all
   -o, --out <path>              Output jobfile path (default: jobs/jobfile_<sim_name>.txt)
   --results-dir <dir>           Stats output directory prefix (default: results)
@@ -88,7 +88,7 @@ Examples:
   ./build.sh -c configs/sector.ini                         # Build 'sim_sector' + jobs/jobfile_sim_sector.txt
   ./build.sh -c configs/sector.ini --set sector_size=4 --set page_fault_penalty=0 --name sector4_pf0
   ./build.sh -c configs/sector.ini --set l2_tlb.sector_size=2,l3.size=16MB --no-rebuild
-  ./build.sh -c base_server --name exp1 --preset 30min     # Build 'exp1' + 30min jobs in jobs/jobfile_exp1.txt
+  ./build.sh -c base_server --name exp1 --preset 2B        # Build 'exp1' + 2B-ref jobs in jobs/jobfile_exp1.txt
   ./build.sh -c all --preset smoke                         # Build sim_<cfg> for every configs/*.ini + jobs/jobfile.txt
   ./build.sh apps                                          # Compile all x86-64 benchmark apps
   ./build.sh test                                          # Build and run unit tests

@@ -41,12 +41,15 @@ Options:
                                   (default: all -> auto-discovers configs/*.ini)
   -t, --tool <name>               Distinct drrun tool name (e.g. sim_sector).
                                   Default: auto-selects sim_<cfg> if built, else drmemtrace
-  -p, --preset <name>             Workload preset (default: smoke):
+  -p, --preset <name>             Workload preset (default: smoke; case-insensitive):
                                     smoke  Fast sanity run (hello, btree, gups, hashjoin, xsbench)
-                                    large  Server-scale workloads capped at 50M refs
-                                    30min  Server-scale workloads capped at 2.5B refs
-                                    2hr    Server-scale workloads capped at 10B refs
-                                    12hr   Massive server workloads capped at 60B refs
+                                    500M   500M refs + exit_after_tracing (heartbeat 25M)
+                                    1B     1B refs + exit_after_tracing (heartbeat 50M)
+                                    2B     2B refs + exit_after_tracing (heartbeat 50M)
+                                    5B     5B refs + exit_after_tracing (heartbeat 100M)
+                                    10B    10B refs + exit_after_tracing (heartbeat 100M)
+                                    20B    20B refs + exit_after_tracing (heartbeat 250M)
+                                    30B    30B refs + exit_after_tracing (heartbeat 250M)
   -a, --apps <list>               Comma-separated apps: hello,btree,gups,hashjoin,xsbench,all
   -o, --out <path>                Output jobfile path (default: jobs/jobfile.txt)
   --results-dir <dir>             Directory prefix for -stats_file outputs (default: results)
@@ -68,8 +71,8 @@ Options:
 
 Examples:
   ./generate_jobs.sh                                        # Smoke jobs for all configs/*.ini
-  ./generate_jobs.sh -c sector -p 30min -o jobs/sector.txt  # 30min jobs for configs/sector.ini
-  ./generate_jobs.sh -c base,sector -a btree,gups -p large  # Compare base vs sector on BTree & GUPS
+  ./generate_jobs.sh -c sector -p 2B -o jobs/sector_2b.txt  # 2B-ref jobs for configs/sector.ini
+  ./generate_jobs.sh -c base,sector -a btree,gups -p 500M   # Compare base vs sector at 500M refs
   ./generate_jobs.sh -c base,sector --smt-apps "btree+xsbench" -p smoke -o jobs/smt_apps.txt
   ./generate_jobs.sh -c base,sector --smt-traces "/media/pravesh/Storage/ALL_TRACES/bc-0.trace.gz+/media/pravesh/Storage/ALL_TRACES/bfs-10.trace.gz" --max-instrs 1000000 -o jobs/smt_traces.txt
   ./generate_jobs.sh --list                                 # Show configs, simulators, and presets
@@ -122,10 +125,13 @@ list_all() {
     echo ""
     echo "Available Presets:"
     echo "  - smoke     Quick verification (small footprints; gups capped at 5M refs)"
-    echo "  - large     Server footprints capped at 50M refs (heartbeat 5M)"
-    echo "  - 30min     Server footprints capped at 2.5B refs + exit_after_tracing (heartbeat 50M)"
-    echo "  - 2hr       Server footprints capped at 10B refs + exit_after_tracing (heartbeat 100M)"
-    echo "  - 12hr      Massive footprints capped at 60B refs + exit_after_tracing (heartbeat 500M)"
+    echo "  - 500M      Server footprints capped at 500M refs + exit_after_tracing (heartbeat 25M)"
+    echo "  - 1B        Server footprints capped at 1B refs + exit_after_tracing (heartbeat 50M)"
+    echo "  - 2B        Server footprints capped at 2B refs + exit_after_tracing (heartbeat 50M)"
+    echo "  - 5B        Server footprints capped at 5B refs + exit_after_tracing (heartbeat 100M)"
+    echo "  - 10B       Server footprints capped at 10B refs + exit_after_tracing (heartbeat 100M)"
+    echo "  - 20B       Server footprints capped at 20B refs + exit_after_tracing (heartbeat 250M)"
+    echo "  - 30B       Server footprints capped at 30B refs + exit_after_tracing (heartbeat 250M)"
     exit 0
 }
 
@@ -227,36 +233,57 @@ case "$PRESET" in
         DEFAULT_HEARTBEAT="1000000"
         DEFAULT_GUPS_MEM="0"
         ;;
-    large)
+    500m)
         DEFAULT_APPS="btree,gups,hashjoin,xsbench"
-        DEFAULT_SIM_REFS="50000000"
-        DEFAULT_EXIT_AFTER="0"
-        DEFAULT_HEARTBEAT="5000000"
+        DEFAULT_SIM_REFS="500000000"
+        DEFAULT_EXIT_AFTER="500000000"
+        DEFAULT_HEARTBEAT="25000000"
         DEFAULT_GUPS_MEM="128"
         ;;
-    30min)
+    1b)
         DEFAULT_APPS="btree,gups,hashjoin,xsbench"
-        DEFAULT_SIM_REFS="2500000000"
-        DEFAULT_EXIT_AFTER="2500000000"
+        DEFAULT_SIM_REFS="1000000000"
+        DEFAULT_EXIT_AFTER="1000000000"
         DEFAULT_HEARTBEAT="50000000"
         DEFAULT_GUPS_MEM="128"
         ;;
-    2hr)
+    2b)
+        DEFAULT_APPS="btree,gups,hashjoin,xsbench"
+        DEFAULT_SIM_REFS="2000000000"
+        DEFAULT_EXIT_AFTER="2000000000"
+        DEFAULT_HEARTBEAT="50000000"
+        DEFAULT_GUPS_MEM="128"
+        ;;
+    5b)
+        DEFAULT_APPS="btree,gups,hashjoin,xsbench"
+        DEFAULT_SIM_REFS="5000000000"
+        DEFAULT_EXIT_AFTER="5000000000"
+        DEFAULT_HEARTBEAT="100000000"
+        DEFAULT_GUPS_MEM="128"
+        ;;
+    10b)
         DEFAULT_APPS="btree,gups,hashjoin,xsbench"
         DEFAULT_SIM_REFS="10000000000"
         DEFAULT_EXIT_AFTER="10000000000"
         DEFAULT_HEARTBEAT="100000000"
         DEFAULT_GUPS_MEM="128"
         ;;
-    12hr)
+    20b)
         DEFAULT_APPS="btree,gups,hashjoin,xsbench"
-        DEFAULT_SIM_REFS="60000000000"
-        DEFAULT_EXIT_AFTER="60000000000"
-        DEFAULT_HEARTBEAT="500000000"
+        DEFAULT_SIM_REFS="20000000000"
+        DEFAULT_EXIT_AFTER="20000000000"
+        DEFAULT_HEARTBEAT="250000000"
+        DEFAULT_GUPS_MEM="128"
+        ;;
+    30b)
+        DEFAULT_APPS="btree,gups,hashjoin,xsbench"
+        DEFAULT_SIM_REFS="30000000000"
+        DEFAULT_EXIT_AFTER="30000000000"
+        DEFAULT_HEARTBEAT="250000000"
         DEFAULT_GUPS_MEM="128"
         ;;
     *)
-        echo "Error: Unknown preset '${PRESET}'. Valid: smoke, large, 30min, 2hr, 12hr" >&2
+        echo "Error: Unknown preset '${PRESET}'. Valid: smoke, 500M, 1B, 2B, 5B, 10B, 20B, 30B" >&2
         exit 1
         ;;
 esac
@@ -325,11 +352,10 @@ get_app_cmd() {
             ;;
         btree)
             case "$preset" in
-                smoke) echo "./apps/BTree 1000 100" ;;
-                large) echo "./apps/BTree 100000000 50000000 256" ;;
-                30min) echo "./apps/BTree 200000000 200000000 256" ;;
-                2hr)   echo "./apps/BTree 250000000 500000000 512" ;;
-                12hr)  echo "./apps/BTree 500000000 2000000000 512" ;;
+                smoke)      echo "./apps/BTree 1000 100" ;;
+                500m|1b|2b) echo "./apps/BTree 100000000 50000000 256" ;;
+                5b|10b)     echo "./apps/BTree 200000000 200000000 256" ;;
+                20b|30b)    echo "./apps/BTree 250000000 500000000 512" ;;
             esac
             ;;
         gups)
@@ -345,7 +371,6 @@ get_app_cmd() {
         xsbench)
             case "$preset" in
                 smoke) echo "./apps/XSBench -s small -g 100 -p 100 -l 100" ;;
-                2hr)   echo "./apps/XSBench -s large -g 1000 -p 1000 -l 10000" ;;
                 *)     echo "./apps/XSBench -s XL -l 34 -p 500000" ;;
             esac
             ;;

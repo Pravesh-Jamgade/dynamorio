@@ -49,7 +49,7 @@ You can build multiple configurations with distinct binary snapshots that never 
 ./build.sh -c all --preset smoke
 
 # Or build a custom-named experiment snapshot before changing C++ simulator code:
-./build.sh -c configs/sector.ini --name sector_v2 --preset 30min
+./build.sh -c configs/sector.ini --name sector_v2 --preset 2B
 
 # Inspect all built distinct simulators:
 ./build.sh list
@@ -86,7 +86,7 @@ When invoked with `--config` (`-c`), it:
 | `--no-rebuild` | Reuse existing compiled binaries when only changing config / `--set` overrides | Disabled |
 | `--no-jobs` | Build the distinct simulator(s) without generating a jobfile | Disabled |
 | `--no-standalone` | Skip building standalone `bin/<sim_name>` (build `drrun` tool only) | Disabled |
-| `-p`, `--preset <name>` | Forwarded to `generate_jobs.sh`: `smoke`, `large`, `30min`, `2hr`, `12hr` | `smoke` |
+| `-p`, `--preset <name>` | Forwarded to `generate_jobs.sh`: `smoke`, `500M`, `1B`, `2B`, `5B`, `10B`, `20B`, `30B` | `smoke` |
 | `-a`, `--apps <list>` | Forwarded to `generate_jobs.sh`: `hello,btree,gups,hashjoin,xsbench,all` | Preset default |
 | `-o`, `--out <path>` | Output jobfile path | `jobs/jobfile_<sim_name>.txt` (single) / `jobs/jobfile.txt` (multi) |
 | `--sim-refs`, `--exit-after`, `--heartbeat`, `--gups-mem`, `--fast-timing`, `--smt-apps`, `--smt-traces`, `--smt-quantum`, `--max-instrs`, `--extra-dr-args` | Forwarded directly to `generate_jobs.sh` | Preset default |
@@ -111,11 +111,11 @@ When invoked with `--config` (`-c`), it:
 # Override config values from CLI without editing configs/sector.ini (writes configs/generated/sector4_pf0.ini):
 ./build.sh -c configs/sector.ini --set sector_size=4 --set page_fault_penalty=0 --set l3.size=16MB --name sector4_pf0 --no-rebuild
 
-# Build custom-named 'exp_fast' with 30min preset and fast analytical timing:
-./build.sh -c configs/base_server.ini --name exp_fast --preset 30min --fast-timing
+# Build custom-named 'exp_fast' with 2B preset and fast analytical timing:
+./build.sh -c configs/base_server.ini --name exp_fast --preset 2B --fast-timing
 
-# Build all configs/*.ini and generate a combined large jobfile:
-./build.sh -c all --preset large --out jobs/jobfile_large.txt
+# Build all configs/*.ini and generate a combined 500M-ref jobfile:
+./build.sh -c all --preset 500M --out jobs/jobfile_500m.txt
 
 # Compile benchmark apps and verify TPC-H dataset:
 ./build.sh apps
@@ -142,7 +142,7 @@ When invoked with `--config` (`-c`), it:
 | :--- | :--- | :--- |
 | `-c`, `--config <spec>` | Config path, bare stem, comma-separated list, or `all` (`configs/*.ini`) | `all` |
 | `-t`, `--tool <name>` | Distinct `drrun -t <name>` tool (single config only). Auto-selects `sim_<cfg>` if built, else `drmemtrace` | Auto |
-| `-p`, `--preset <name>` | Scale preset: `smoke`, `large`, `30min`, `2hr`, `12hr` | `smoke` |
+| `-p`, `--preset <name>` | Scale preset (case-insensitive): `smoke`, `500M`, `1B`, `2B`, `5B`, `10B`, `20B`, `30B` | `smoke` |
 | `-a`, `--apps <list>` | Comma-separated apps: `hello,btree,gups,hashjoin,xsbench,all` | Preset default |
 | `-o`, `--out <path>` | Output jobfile path | `jobs/jobfile.txt` |
 | `--results-dir <dir>` | Directory prefix for `-stats_file` paths | `results` |
@@ -163,10 +163,13 @@ When invoked with `--config` (`-c`), it:
 | Preset | Default Apps | `-sim_refs` | `-exit_after_tracing` | Heartbeat |
 | :--- | :--- | :--- | :--- | :--- |
 | `smoke` | `hello, btree, gups, hashjoin, xsbench` | unlimited (`gups`: 5M) | disabled | 1M |
-| `large` | `btree, gups, hashjoin, xsbench` | 50M | disabled | 5M |
-| `30min` | `btree, gups, hashjoin, xsbench` | 2.5B | 2.5B | 50M |
-| `2hr` | `btree, gups, hashjoin, xsbench` | 10B | 10B | 100M |
-| `12hr` | `btree, gups, hashjoin, xsbench` | 60B | 60B | 500M |
+| `500M` | `btree, gups, hashjoin, xsbench` | 500M | 500M | 25M |
+| `1B` | `btree, gups, hashjoin, xsbench` | 1B | 1B | 50M |
+| `2B` | `btree, gups, hashjoin, xsbench` | 2B | 2B | 50M |
+| `5B` | `btree, gups, hashjoin, xsbench` | 5B | 5B | 100M |
+| `10B` | `btree, gups, hashjoin, xsbench` | 10B | 10B | 100M |
+| `20B` | `btree, gups, hashjoin, xsbench` | 20B | 20B | 250M |
+| `30B` | `btree, gups, hashjoin, xsbench` | 30B | 30B | 250M |
 
 ### Examples
 ```bash
@@ -176,11 +179,11 @@ When invoked with `--config` (`-c`), it:
 # Generate a smoke jobfile across all configs in configs/*.ini:
 ./generate_jobs.sh --preset smoke
 
-# Generate a 2-hour comparison between base and sector on BTree and GUPS:
-./generate_jobs.sh -c base,sector -a btree,gups -p 2hr -o jobs/compare_2hr.txt
+# Generate a 10B-ref comparison between base and sector on BTree and GUPS:
+./generate_jobs.sh -c base,sector -a btree,gups -p 10B -o jobs/compare_10b.txt
 
-# Generate jobs for a custom-named simulator with a 64 GB GUPS table:
-./generate_jobs.sh -c configs/base_server.ini -t exp_fast -a gups -p large --gups-mem 64 -o jobs/gups_64gb.txt
+# Generate jobs for a custom-named simulator with a 64 GB GUPS table at 500M refs:
+./generate_jobs.sh -c configs/base_server.ini -t exp_fast -a gups -p 500M --gups-mem 64 -o jobs/gups_64gb.txt
 ```
 
 ---
