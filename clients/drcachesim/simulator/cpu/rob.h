@@ -40,8 +40,9 @@
 
 // Provide standard integer types.
 #include <stdint.h>
-// Provide dynamic array and deque containers.
+// Provide dynamic array, deque, and hash map containers.
 #include <deque>
+#include <unordered_map>
 #include <vector>
 // Provide standard string class.
 #include <string>
@@ -120,14 +121,16 @@ public:
            std::vector<dyn_instruction_t> &committed_out);
 
     /**
-     * @brief Flushes all instructions younger than `squashed_seq_id` (e.g. after a branch
-     *        misprediction).
+     * @brief Flushes instructions younger than `squashed_seq_id` (e.g. after a branch
+     *        misprediction). When `tid >= 0`, only squashes entries belonging to `tid`
+     *        so sibling SMT threads in the shared ROB remain undisturbed.
      *
      * @param squashed_seq_id Sequence ID of the branch that mispredicted.
+     * @param tid             Optional thread ID scope (-1 = all threads).
      * @return Number of speculative instructions squashed from the ROB.
      */
     size_t
-    squash_after(uint64_t squashed_seq_id);
+    squash_after(uint64_t squashed_seq_id, memref_tid_t tid = -1);
 
     /**
      * @brief Prints ROB statistics (dispatches, commits, full stalls, head-of-line stalls).
@@ -153,10 +156,15 @@ public:
     int64_t total_squashes() const { return total_squashes_; } // Total squashed instructions.
     int64_t head_of_line_stalls() const { return head_of_line_stalls_; } // Head of line commit stalls.
     int64_t rob_full_stalls() const { return rob_full_stalls_; } // Stalls due to full ROB.
+    size_t get_pid_occupancy(memref_pid_t pid) const; // Current ROB entries held by PID.
+    size_t get_pid_peak_occupancy(memref_pid_t pid) const; // Peak ROB entries held by PID.
 
 private:
     size_t capacity_;                 // Maximum entries allowed in the ROB.
     std::deque<rob_entry_t> entries_; // Double-ended queue for in-order FIFO tracking.
+    std::unordered_map<memref_pid_t, size_t> pid_occupancy_;      // Current shared ROB slots per PID.
+    std::unordered_map<memref_pid_t, size_t> pid_peak_occupancy_; // Peak shared ROB slots per PID.
+    std::unordered_map<memref_tid_t, size_t> tid_occupancy_;      // Current active entries per TID.
 
     // Statistics counters.
     int64_t total_dispatches_ = 0;     // Total instructions dispatched into ROB.

@@ -121,6 +121,7 @@ struct dyn_instruction_t {
 
     // Memory access properties (for Load/Store instructions).
     addr_t mem_addr = 0;             // Target virtual address.
+    addr_t mem_paddr = 0;            // Translated physical address (for PIPT cache/MSHR tagging).
     size_t mem_size = 0;             // Access width in bytes.
     bool is_write = false;           // True for store, false for load.
 

@@ -33,10 +33,12 @@
 // Implementation header.
 #include "cpu/cpu_simulator.h"
 
-// Provide standard file stream support for stats.log.
+// Provide standard file stream and algorithm support.
+#include <algorithm>
 #include <fstream>
 // Provide standard output formatting.
 #include <iomanip>
+#include <sstream>
 
 // Open outer DynamoRIO namespace.
 namespace dynamorio {
@@ -51,6 +53,8 @@ cpu_simulator_t::cpu_simulator_t(const cpu_simulator_knobs_t &knobs)
     , knobs_(knobs)
     // Allocate the shared multi-process 4-level radix page table manager.
     , address_space_mgr_(new mmu_address_space_manager_t())
+    // Allocate the shared per-VMA STLB and leaf-PTE tracker.
+    , vma_mmu_tracker_(new vma_mmu_tracker_t())
 {
     // 1. Initialize the 3-Level Cache hierarchy (split L1I/L1D -> L2 -> Shared L3/LLC).
     three_level_cache_knobs_t c_knobs;
@@ -165,7 +169,8 @@ cpu_simulator_t::cpu_simulator_t(const cpu_simulator_knobs_t &knobs)
         // Construct the core pipeline coupling Front-End, ROB, LSQ, TLBs, and 3-level cache!
         cores_[i].reset(new cpu_core_t(core_knobs, cache_hierarchy_.get(),
                                        itlbs_[i].get(), dtlbs_[i].get(),
-                                       l2_tlbs_[i].get(), walkers_[i].get()));
+                                       l2_tlbs_[i].get(), walkers_[i].get(),
+                                       vma_mmu_tracker_.get()));
     }
 }
 
@@ -185,14 +190,58 @@ cpu_simulator_t::~cpu_simulator_t()
     }
 }
 
+void
+cpu_simulator_t::register_program_name(memref_pid_t pid, const std::string &name)
+{
+    std::string clean = name;
+    for (size_t i = 0; i < clean.size(); ++i) {
+        if (clean[i] == ',' || clean[i] == '\n' || clean[i] == '\r') {
+            clean[i] = '_';
+        }
+    }
+    pid_names_[pid] = clean.empty() ? ("pid_" + std::to_string(pid)) : clean;
+}
+
+std::string
+cpu_simulator_t::resolve_program_name(memref_pid_t pid) const
+{
+    auto it = pid_names_.find(pid);
+    if (it != pid_names_.end() && !it->second.empty()) {
+        return it->second;
+    }
+    if (pid > 0) {
+        std::ostringstream oss;
+        oss << "/proc/" << pid << "/comm";
+        std::ifstream ifs(oss.str().c_str());
+        std::string comm;
+        if (ifs.is_open() && std::getline(ifs, comm) && !comm.empty()) {
+            for (size_t i = 0; i < comm.size(); ++i) {
+                if (comm[i] == ',' || comm[i] == '\n' || comm[i] == '\r') {
+                    comm[i] = '_';
+                }
+            }
+            pid_names_[pid] = comm;
+            return comm;
+        }
+    }
+    std::string fallback = "pid_" + std::to_string(pid);
+    pid_names_[pid] = fallback;
+    return fallback;
+}
+
 bool
-cpu_simulator_t::process_memref(const memref_t &memref)
+cpu_simulator_t::dispatch_memref_direct(const memref_t &memref) const
 {
     // Check if user specified a maximum reference limit and threshold reached.
     if (knobs_.sim_refs > 0 && total_simulated_refs_ >= knobs_.sim_refs) {
         return true; // Ignore subsequent references once reference limit reached.
     }
     ++total_simulated_refs_; // Increment total memory reference count.
+
+    // Cache live program name while the process is still running.
+    if (memref.data.pid > 0 && pid_names_.find(memref.data.pid) == pid_names_.end()) {
+        resolve_program_name(memref.data.pid);
+    }
 
     // Check if this memory reference represents an instruction fetch.
     if (type_is_instr(memref.instr.type)) {
@@ -205,14 +254,147 @@ cpu_simulator_t::process_memref(const memref_t &memref)
         }
     }
 
+    // Track VMA-modifying system calls so online /proc/<pid>/maps snapshots stay fresh.
+    if (memref.marker.type == TRACE_TYPE_MARKER &&
+        memref.marker.marker_type == TRACE_MARKER_TYPE_SYSCALL &&
+        vma_mmu_tracker_ != nullptr) {
+        vma_mmu_tracker_->on_syscall_marker(memref.marker.pid,
+                                            memref.marker.marker_value);
+    }
+
     // Identify target CPU core index based on thread ID.
-    int core_index = core_for_thread(memref.data.tid);
-    if (core_index < 0 || static_cast<unsigned int>(core_index) >= knobs_.num_cores) {
-        core_index = 0;
+    int core_index = 0;
+    if (knobs_.num_cores > 1) {
+        core_index = const_cast<cpu_simulator_t *>(this)->core_for_thread(memref.data.tid);
+        if (core_index < 0 || static_cast<unsigned int>(core_index) >= knobs_.num_cores) {
+            core_index = 0;
+        }
     }
 
     // Ingest trace record into the core's out-of-order execution pipeline.
     return cores_[core_index]->process_memref(memref);
+}
+
+void
+cpu_simulator_t::drain_smt_turn(memref_tid_t tid, uint64_t max_instrs) const
+{
+    auto it = smt_queues_.find(tid);
+    if (it == smt_queues_.end() || it->second.refs.empty()) {
+        return;
+    }
+    smt_tid_queue_t &q = it->second;
+    uint64_t instrs_dispatched = 0;
+    while (!q.refs.empty()) {
+        const memref_t &front = q.refs.front();
+        bool is_instr = type_is_instr(front.instr.type);
+        if (is_instr && instrs_dispatched >= max_instrs) {
+            break;
+        }
+        memref_t ref = front;
+        q.refs.pop_front();
+        if (is_instr) {
+            ++instrs_dispatched;
+            if (q.instr_count > 0) {
+                --q.instr_count;
+            }
+        }
+        dispatch_memref_direct(ref);
+    }
+}
+
+void
+cpu_simulator_t::flush_smt_buffers() const
+{
+    if (smt_queues_.empty()) {
+        return;
+    }
+    uint64_t qlen = (knobs_.smt_quantum > 0) ? knobs_.smt_quantum : 4ULL;
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        for (size_t i = 0; i < smt_tid_order_.size(); ++i) {
+            memref_tid_t tid = smt_tid_order_[i];
+            auto it = smt_queues_.find(tid);
+            if (it != smt_queues_.end() && !it->second.refs.empty()) {
+                drain_smt_turn(tid, qlen);
+                progress = true;
+            }
+        }
+    }
+    smt_queues_.clear();
+    smt_tid_order_.clear();
+    smt_rr_idx_ = 0;
+}
+
+bool
+cpu_simulator_t::process_memref(const memref_t &memref)
+{
+    // Pass-through fast path when online SMT interleaving is disabled.
+    if (knobs_.smt_quantum == 0) {
+        return dispatch_memref_direct(memref);
+    }
+    if (knobs_.sim_refs > 0 && total_simulated_refs_ >= knobs_.sim_refs) {
+        return true;
+    }
+
+    memref_tid_t tid = memref.data.tid;
+    if (memref.data.pid > 0 && pid_names_.find(memref.data.pid) == pid_names_.end()) {
+        resolve_program_name(memref.data.pid);
+    }
+
+    auto qit = smt_queues_.find(tid);
+    if (qit == smt_queues_.end()) {
+        smt_tid_order_.push_back(tid);
+        qit = smt_queues_.emplace(tid, smt_tid_queue_t()).first;
+    }
+    qit->second.refs.push_back(memref);
+    if (type_is_instr(memref.instr.type)) {
+        ++qit->second.instr_count;
+    }
+
+    // Drain immediately on thread exit so exiting threads never stall buffered records.
+    if (memref.exit.type == TRACE_TYPE_THREAD_EXIT) {
+        while (!qit->second.refs.empty()) {
+            drain_smt_turn(tid, knobs_.smt_quantum);
+        }
+        return true;
+    }
+
+    const uint64_t high_watermark = std::max<uint64_t>(knobs_.smt_quantum * 32ULL, 1024ULL);
+    while (true) {
+        size_t ready_tids = 0;
+        bool hit_watermark = false;
+        for (size_t i = 0; i < smt_tid_order_.size(); ++i) {
+            const smt_tid_queue_t &tq = smt_queues_[smt_tid_order_[i]];
+            if (tq.instr_count >= knobs_.smt_quantum) {
+                ++ready_tids;
+            }
+            if (tq.instr_count >= high_watermark || tq.refs.size() >= high_watermark * 4ULL) {
+                hit_watermark = true;
+            }
+        }
+        if (ready_tids < 2 && !hit_watermark) {
+            break;
+        }
+        // Select next ready TID in round-robin order and dispatch `smt_quantum` instructions.
+        bool drained = false;
+        for (size_t step = 0; step < smt_tid_order_.size(); ++step) {
+            size_t idx = (smt_rr_idx_ + step) % smt_tid_order_.size();
+            memref_tid_t cand = smt_tid_order_[idx];
+            const smt_tid_queue_t &tq = smt_queues_[cand];
+            if (tq.instr_count >= knobs_.smt_quantum ||
+                (hit_watermark && !tq.refs.empty())) {
+                drain_smt_turn(cand, knobs_.smt_quantum);
+                smt_rr_idx_ = (idx + 1) % smt_tid_order_.size();
+                drained = true;
+                break;
+            }
+        }
+        if (!drained) {
+            break;
+        }
+    }
+    return true;
 }
 
 void
@@ -240,6 +422,9 @@ cpu_simulator_t::print_heartbeat(uint64_t instrs) const
 void
 cpu_simulator_t::print_csv_stats(std::ostream &os) const
 {
+    // First drain any buffered online SMT queues in round-robin order.
+    flush_smt_buffers();
+
     // Drain remaining in-flight instructions from CPU cores.
     for (unsigned int i = 0; i < knobs_.num_cores; ++i) {
         cores_[i]->flush_and_drain_pipeline(); // Ensure pipeline is fully drained.
@@ -745,11 +930,130 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
             os << "cpu" << c << ",ptw_level4, 0, " << l4_l1d << ", " << l4_l2 << ", " << l4_l3 << ", " << l4_dram << "\n";
         }
     }
+
+    // Per-VMA STLB miss and leaf-PTE cache-level breakdown.
+    if (vma_mmu_tracker_ != nullptr) {
+        vma_mmu_tracker_->print_csv_stats(os);
+    }
+
+    // Aggregate per-program (per-PID) shared-core resource statistics for SMT / multi-programmed runs.
+    std::unordered_map<memref_pid_t, smt_pid_stats_t> agg_pid;
+    for (unsigned int c = 0; c < knobs_.num_cores; ++c) {
+        if (cores_[c] == nullptr) {
+            continue;
+        }
+        const auto &c_map = cores_[c]->get_pid_stats();
+        for (auto it = c_map.begin(); it != c_map.end(); ++it) {
+            smt_pid_stats_t &dst = agg_pid[it->first];
+            const smt_pid_stats_t &src = it->second;
+            dst.pid = it->first;
+            dst.instructions_fetched += src.instructions_fetched;
+            dst.instructions_retired += src.instructions_retired;
+            dst.loads += src.loads;
+            dst.stores += src.stores;
+            dst.branch_mispredicts += src.branch_mispredicts;
+            dst.rob_dispatches += src.rob_dispatches;
+            dst.rob_full_stalls += src.rob_full_stalls;
+            dst.lq_dispatches += src.lq_dispatches;
+            dst.lq_full_stalls += src.lq_full_stalls;
+            dst.sq_dispatches += src.sq_dispatches;
+            dst.sq_full_stalls += src.sq_full_stalls;
+            dst.lsq_forwardings += src.lsq_forwardings;
+            if (src.peak_rob_occupancy > dst.peak_rob_occupancy) {
+                dst.peak_rob_occupancy = src.peak_rob_occupancy;
+            }
+            if (src.peak_lq_occupancy > dst.peak_lq_occupancy) {
+                dst.peak_lq_occupancy = src.peak_lq_occupancy;
+            }
+            if (src.peak_sq_occupancy > dst.peak_sq_occupancy) {
+                dst.peak_sq_occupancy = src.peak_sq_occupancy;
+            }
+            dst.l1i_hits += src.l1i_hits;
+            dst.l1i_misses += src.l1i_misses;
+            dst.l1d_hits += src.l1d_hits;
+            dst.l1d_misses += src.l1d_misses;
+            dst.l2_hits += src.l2_hits;
+            dst.l2_misses += src.l2_misses;
+            dst.llc_hits += src.llc_hits;
+            dst.llc_misses += src.llc_misses;
+            dst.dram_accesses += src.dram_accesses;
+            dst.l1i_mshr_allocs += src.l1i_mshr_allocs;
+            dst.l1d_mshr_allocs += src.l1d_mshr_allocs;
+            dst.l2_mshr_allocs += src.l2_mshr_allocs;
+            dst.l3_mshr_allocs += src.l3_mshr_allocs;
+            dst.itlb_hits += src.itlb_hits;
+            dst.itlb_misses += src.itlb_misses;
+            dst.dtlb_hits += src.dtlb_hits;
+            dst.dtlb_misses += src.dtlb_misses;
+            dst.l2tlb_hits += src.l2tlb_hits;
+            dst.l2tlb_misses += src.l2tlb_misses;
+            dst.ptw_walks += src.ptw_walks;
+        }
+    }
+
+    std::vector<smt_pid_stats_t> sorted_pids;
+    sorted_pids.reserve(agg_pid.size());
+    int64_t total_pid_rob_dispatches = 0;
+    for (auto it = agg_pid.begin(); it != agg_pid.end(); ++it) {
+        sorted_pids.push_back(it->second);
+        total_pid_rob_dispatches += it->second.rob_dispatches;
+    }
+    std::sort(sorted_pids.begin(), sorted_pids.end(),
+              [](const smt_pid_stats_t &a, const smt_pid_stats_t &b) {
+                  if (a.instructions_retired != b.instructions_retired) {
+                      return a.instructions_retired > b.instructions_retired;
+                  }
+                  return a.pid < b.pid;
+              });
+
+    os << "SMT programs count, " << sorted_pids.size() << "\n";
+    uint64_t eff_smt_q = (reported_smt_quantum_ > 0) ? reported_smt_quantum_ : knobs_.smt_quantum;
+    os << "SMT quantum, " << eff_smt_q << "\n";
+    os << "[SMT_PER_PROGRAM_STATS]\n";
+    os << "pid, program, instrs_fetched, instrs_retired, ipc_share, loads, stores, "
+          "rob_dispatches, rob_share_pct, rob_peak, rob_full_stalls, "
+          "lq_peak, sq_peak, lsq_forwardings, branch_mispredicts, "
+          "l1i_hits, l1i_misses, l1d_hits, l1d_misses, l2_hits, l2_misses, "
+          "llc_hits, llc_misses, dram_accesses, "
+          "l1i_mshr_allocs, l1d_mshr_allocs, l2_mshr_allocs, l3_mshr_allocs, "
+          "itlb_hits, itlb_misses, dtlb_hits, dtlb_misses, l2tlb_hits, l2tlb_misses, ptw_walks\n";
+    for (size_t i = 0; i < sorted_pids.size(); ++i) {
+        const smt_pid_stats_t &p = sorted_pids[i];
+        double ipc_share = (total_cycles > 0)
+            ? (static_cast<double>(p.instructions_retired) / static_cast<double>(total_cycles))
+            : 0.0;
+        double rob_share_pct = (total_pid_rob_dispatches > 0)
+            ? (100.0 * static_cast<double>(p.rob_dispatches) /
+               static_cast<double>(total_pid_rob_dispatches))
+            : 0.0;
+        os << p.pid << ", " << resolve_program_name(p.pid) << ", "
+           << p.instructions_fetched << ", " << p.instructions_retired << ", "
+           << std::fixed << std::setprecision(4) << ipc_share << ", "
+           << p.loads << ", " << p.stores << ", "
+           << p.rob_dispatches << ", " << std::fixed << std::setprecision(2) << rob_share_pct << ", "
+           << p.peak_rob_occupancy << ", " << p.rob_full_stalls << ", "
+           << p.peak_lq_occupancy << ", " << p.peak_sq_occupancy << ", "
+           << p.lsq_forwardings << ", " << p.branch_mispredicts << ", "
+           << p.l1i_hits << ", " << p.l1i_misses << ", "
+           << p.l1d_hits << ", " << p.l1d_misses << ", "
+           << p.l2_hits << ", " << p.l2_misses << ", "
+           << p.llc_hits << ", " << p.llc_misses << ", "
+           << p.dram_accesses << ", "
+           << p.l1i_mshr_allocs << ", " << p.l1d_mshr_allocs << ", "
+           << p.l2_mshr_allocs << ", " << p.l3_mshr_allocs << ", "
+           << p.itlb_hits << ", " << p.itlb_misses << ", "
+           << p.dtlb_hits << ", " << p.dtlb_misses << ", "
+           << p.l2tlb_hits << ", " << p.l2tlb_misses << ", "
+           << p.ptw_walks << "\n";
+    }
 }
 
 bool
 cpu_simulator_t::print_results()
 {
+    // Flush any pending online SMT buffers before printing human-readable summaries.
+    flush_smt_buffers();
+
     // Print comprehensive human-readable simulation results.
     std::cerr << "===================================================================\n";
     std::cerr << "       OUT-OF-ORDER CPU, MMU & 3-LEVEL CACHE SIMULATION RESULTS     \n";

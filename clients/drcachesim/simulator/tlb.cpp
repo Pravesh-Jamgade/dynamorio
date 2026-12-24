@@ -88,6 +88,19 @@ tlb_t::compute_canonical_tag(memref_pid_t pid, addr_t addr, page_size_kind_t *ki
     return compute_tag(aligned_addr);
 }
 
+static addr_t
+compute_resolved_paddr(addr_t vaddr, addr_t ppn, page_size_kind_t kind)
+{
+    uint64_t mask = 0xFFFULL;
+    if (kind == page_size_kind_t::PAGE_SIZE_2MB) {
+        mask = (1ULL << 21) - 1ULL;
+    } else if (kind == page_size_kind_t::PAGE_SIZE_1GB) {
+        mask = (1ULL << 30) - 1ULL;
+    }
+    return ((ppn << 12) & ~static_cast<addr_t>(mask)) |
+        (vaddr & static_cast<addr_t>(mask));
+}
+
 void
 tlb_t::request(const memref_t &memref_in)
 {
@@ -138,6 +151,10 @@ tlb_t::request(const memref_t &memref_in)
             last_access_result_.hit_l1 = (parent_ != nullptr);
             last_access_result_.hit_l2 = (parent_ == nullptr);
             last_access_result_.latency_cycles = hit_latency_;
+            last_access_result_.paddr = compute_resolved_paddr(
+                start_addr, typed_fast->get_sub_entry_ppn(fast_sub_idx),
+                typed_fast->get_sub_entry_kind(fast_sub_idx));
+            last_access_result_.has_paddr = true;
             return;
         }
     }
@@ -145,7 +162,14 @@ tlb_t::request(const memref_t &memref_in)
     // Make a mutable copy of `memref_in` to slice across page boundaries if needed.
     memref_t memref = memref_in;
     addr_t cur_addr = start_addr;
+    bool is_first_page = true;
     while (true) {
+        bool cur_hit_l1 = false;
+        bool cur_hit_l2 = false;
+        bool cur_ptw_walk = false;
+        bool cur_page_fault = false;
+        uint64_t cur_latency = hit_latency_;
+
         // Resolve canonical tag, page kind, and page byte size for `cur_addr`.
         page_size_kind_t cur_kind = page_size_kind_t::PAGE_SIZE_4KB;
         uint64_t cur_page_bytes = static_cast<uint64_t>(block_size_);
@@ -189,9 +213,15 @@ tlb_t::request(const memref_t &memref_in)
                     ((tlb_stats_t *)stats_)->record_sector_tag_hit();
                 }
                 // Record translation outcome for hit in this TLB.
-                last_access_result_.hit_l1 = (parent_ != nullptr);
-                last_access_result_.hit_l2 = (parent_ == nullptr);
-                last_access_result_.latency_cycles = hit_latency_;
+                cur_hit_l1 = (parent_ != nullptr);
+                cur_hit_l2 = (parent_ == nullptr);
+                cur_latency = hit_latency_;
+                if (is_first_page) {
+                    last_access_result_.paddr = compute_resolved_paddr(
+                        cur_addr, typed_entry->get_sub_entry_ppn(cur_sub_idx),
+                        typed_entry->get_sub_entry_kind(cur_sub_idx));
+                    last_access_result_.has_paddr = true;
+                }
                 break;
             }
         }
@@ -250,11 +280,22 @@ tlb_t::request(const memref_t &memref_in)
                 ((tlb_t *)parent_)
                     ->lookup_entry(pid, memref.data.addr, &resolved_ppn, &resolved_kind);
                 const auto &p_res = ((tlb_t *)parent_)->get_last_access_result();
-                last_access_result_.hit_l1 = false;
-                last_access_result_.hit_l2 = p_res.hit_l2;
-                last_access_result_.ptw_walk = p_res.ptw_walk;
-                last_access_result_.is_page_fault = p_res.is_page_fault;
-                last_access_result_.latency_cycles = hit_latency_ + p_res.latency_cycles;
+                cur_hit_l1 = false;
+                cur_hit_l2 = p_res.hit_l2;
+                cur_ptw_walk = p_res.ptw_walk;
+                cur_page_fault = p_res.is_page_fault;
+                cur_latency = hit_latency_ + p_res.latency_cycles;
+                if (p_res.ptw_walk) {
+                    last_access_result_.leaf_pte_hit_level = p_res.leaf_pte_hit_level;
+                }
+                for (uint8_t k = 0; k < p_res.num_ptw_walks; ++k) {
+                    if (last_access_result_.num_ptw_walks < tlb_access_result_t::MAX_PTW_WALKS) {
+                        uint8_t slot = last_access_result_.num_ptw_walks++;
+                        last_access_result_.ptw_walk_addrs[slot] = p_res.ptw_walk_addrs[k];
+                        last_access_result_.leaf_pte_hit_levels[slot] =
+                            p_res.leaf_pte_hit_levels[k];
+                    }
+                }
             } else if (page_table_walker_ != nullptr) {
                 // This is a last-level (L2) TLB miss and a hardware page table walker is
                 // attached: execute the multi-level radix page table walk!
@@ -263,11 +304,20 @@ tlb_t::request(const memref_t &memref_in)
                 if (page_table_walker_->walk(memref, memref.data.addr, &ptw_res)) {
                     resolved_ppn = ptw_res.page_base_paddr >> 12;
                     resolved_kind = ptw_res.page_size_kind;
-                    last_access_result_.hit_l1 = false;
-                    last_access_result_.hit_l2 = false;
-                    last_access_result_.ptw_walk = true;
-                    last_access_result_.is_page_fault = ptw_res.is_page_fault;
-                    last_access_result_.latency_cycles = hit_latency_ + ptw_res.total_latency_cycles;
+                    cur_hit_l1 = false;
+                    cur_hit_l2 = false;
+                    cur_ptw_walk = true;
+                    cur_page_fault = ptw_res.is_page_fault;
+                    cur_latency = hit_latency_ + ptw_res.total_latency_cycles;
+                    ptw_cache_hit_level_t leaf_lvl = ptw_res.steps.empty()
+                        ? ptw_cache_hit_level_t::HIT_DRAM
+                        : ptw_res.steps.back().cache_hit_level;
+                    last_access_result_.leaf_pte_hit_level = leaf_lvl;
+                    if (last_access_result_.num_ptw_walks < tlb_access_result_t::MAX_PTW_WALKS) {
+                        uint8_t slot = last_access_result_.num_ptw_walks++;
+                        last_access_result_.ptw_walk_addrs[slot] = memref.data.addr;
+                        last_access_result_.leaf_pte_hit_levels[slot] = leaf_lvl;
+                    }
                     // Install all sector entries brought in from the leaf PTE block!
                     if (sector_size_ > 1) {
                         typed_entry->sector_size_ = sector_size_;
@@ -286,10 +336,10 @@ tlb_t::request(const memref_t &memref_in)
                     }
                 }
             } else {
-                last_access_result_.hit_l1 = false;
-                last_access_result_.hit_l2 = false;
-                last_access_result_.ptw_walk = false;
-                last_access_result_.latency_cycles = hit_latency_ + 150;
+                cur_hit_l1 = false;
+                cur_hit_l2 = false;
+                cur_ptw_walk = false;
+                cur_latency = hit_latency_ + 150;
             }
             // Install the translation into the selected way of this TLB.
             tlb_entry->tag_ = cur_tag;
@@ -297,6 +347,32 @@ tlb_t::request(const memref_t &memref_in)
             typed_entry->ppn_ = resolved_ppn;
             typed_entry->page_size_kind_ = resolved_kind;
             typed_entry->set_sub_entry_dirty(cur_sub_idx, memref.data.type == TRACE_TYPE_WRITE);
+            if (is_first_page) {
+                last_access_result_.paddr =
+                    compute_resolved_paddr(cur_addr, resolved_ppn, resolved_kind);
+                last_access_result_.has_paddr = true;
+            }
+        }
+
+        // Merge per-page translation outcome into `last_access_result_` without clobbering
+        // an earlier page's PTW walk on cross-page accesses.
+        if (is_first_page) {
+            last_access_result_.hit_l1 = cur_hit_l1;
+            last_access_result_.hit_l2 = cur_hit_l2;
+            last_access_result_.ptw_walk = cur_ptw_walk;
+            last_access_result_.is_page_fault = cur_page_fault;
+            last_access_result_.latency_cycles = cur_latency;
+            is_first_page = false;
+        } else {
+            last_access_result_.hit_l1 = last_access_result_.hit_l1 && cur_hit_l1;
+            last_access_result_.ptw_walk = last_access_result_.ptw_walk || cur_ptw_walk;
+            last_access_result_.hit_l2 =
+                (last_access_result_.hit_l2 || cur_hit_l2) && !last_access_result_.ptw_walk;
+            last_access_result_.is_page_fault =
+                last_access_result_.is_page_fault || cur_page_fault;
+            if (cur_latency > last_access_result_.latency_cycles) {
+                last_access_result_.latency_cycles = cur_latency;
+            }
         }
 
         // Update replacement policy state for the accessed way.

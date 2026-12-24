@@ -302,35 +302,65 @@ When the target application terminates, the O3 pipeline drains all pending store
 
 ---
 
-### 5.2 Running Saved Google Datacenter & ChampSim Traces (`bin/run_cpu_sim`)
+### 5.2 Running Saved Google Datacenter & ChampSim Traces (`bin/run_cpu_sim`, `bin/sim_*`)
 
-To simulate existing binary traces (`.trace`, `.gz`, `.xz`) directly without DynamoRIO runtime overhead, use the standalone driver [`bin/run_cpu_sim`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/cpu/run_cpu_sim.cpp):
+To simulate existing binary traces (`.trace`, `.gz`, `.xz`) directly without DynamoRIO runtime overhead, use the standalone driver [`bin/run_cpu_sim`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/cpu/run_cpu_sim.cpp) (or config-named snapshots such as `bin/sim_base` and `bin/sim_sector` produced by `./build.sh -c <config.ini>`):
 
-#### A. Running CloudSuite 96-Byte Traces (4 stores, 4 loads, ASID):
+#### A. Running Standard 64-Byte ChampSim Traces with INI Configs (Baseline vs. Sector):
+```bash
+# Baseline (sector=1):
+./bin/sim_base \
+  --config configs/base.ini \
+  --trace /media/pravesh/Storage/ALL_TRACES/bc-0.trace.gz \
+  --format standard \
+  --max_instrs 1000000 \
+  --stats_file results/stats_bc0_sim_base.log
+
+# Sectored L2 TLB (sector=8):
+./bin/sim_sector \
+  --config configs/sector.ini \
+  --trace /media/pravesh/Storage/ALL_TRACES/bc-0.trace.gz \
+  --format standard \
+  --max_instrs 1000000 \
+  --stats_file results/stats_bc0_sim_sector.log
+```
+
+#### B. Running CloudSuite 96-Byte Traces (4 stores, 4 loads, ASID):
 ```bash
 ./bin/run_cpu_sim \
+  --config configs/sector.ini \
   --trace /media/pravesh/Storage/ALL_TRACES/nutch_phase0_core1.trace.xz \
   --format cloudsuite \
   --max_instrs 1000000 \
-  --rob_size 256 \
-  --lq_size 72 \
-  --sq_size 56
+  --stats_file results/stats_nutch_sim_sector.log
 ```
 
-#### B. Running Standard 64-Byte ChampSim Traces:
-```bash
-./bin/run_cpu_sim \
-  --trace /media/pravesh/Storage/ALL_TRACES/bc-0.trace.gz \
-  --format standard \
-  --max_instrs 1000000
-```
-
-#### C. Running Traces with Automatic Stride Detection:
+#### C. Running Traces with Automatic Format Detection (and CLI Overrides):
 ```bash
 ./bin/run_cpu_sim \
   --trace /media/pravesh/Storage/ALL_TRACES/llama2.c-stories110M.1.champsimtrace.gz \
-  --max_instrs 500000
+  --max_instrs 500000 \
+  --rob_size 256 --lq_size 72 --sq_size 56
 ```
+
+#### D. Running Multi-Programmed Single-Core SMT (2+ ChampSim Traces Sharing 1 Core):
+```bash
+./bin/sim_sector \
+  --config configs/sector.ini \
+  --trace /media/pravesh/Storage/ALL_TRACES/bc-0.trace.gz \
+  --trace /media/pravesh/Storage/ALL_TRACES/bfs-10.trace.gz \
+  --smt_quantum 4 \
+  --max_instrs 1000000 \
+  --stats_file results/stats_smt_bc_bfs_sector.log
+```
+And for **live multi-programmed SMT applications** via `drrun`:
+```bash
+./build/bin64/drrun -t sim_sector -simulator_type cpu -cpu_config configs/sector.ini \
+  -smt_quantum 4 -stats_file results/stats_smt_apps_sector.log \
+  -- /bin/sh -c "./apps/BTree 1000 100 & ./apps/XSBench -s small -g 100 -p 100 -l 100 & wait"
+```
+
+> **Note on `[VMA_MMU_STATS]` in Offline ChampSim Mode**: Because ChampSim traces do not contain OS `/proc/<pid>/maps` metadata, `run_cpu_sim` disables host procfs probing (`set_allow_proc_maps(false)`) and deterministically partitions data addresses into 1 GB aligned synthetic segments (`vma_type = synthetic`, `path = [synthetic-1GB]`). All translation counters (`data_accesses`, `unique_vpn`, `stlb_misses`, `leaf_pte_l1d/l2/llc/dram`, `compulsory_dram`, `noncompulsory_dram`) are recorded identically to live `drrun` runs.
 
 ---
 
@@ -410,7 +440,11 @@ int main() {
 
 | Option | Flag in `run_cpu_sim` | drcachesim Flag | Default | Description |
 |---|---|---|---|---|
-| Trace Path | `--trace <path>` | `-champsim_trace` | `""` | Path to trace file (`.trace`, `.gz`, `.xz`). |
+| INI Config | `--config`, `-c <ini>` | `-cpu_config <ini>` | `""` | Load CPU, cache, MMU, and L2 TLB knobs from INI profile. |
+| Stats Output | `--stats_file <path>` | `-stats_file <path>` | `stats.log` | Destination CSV statistics log file. |
+| Trace Path | `--trace <path>` (repeatable) / `--traces <p1,p2>` | `-champsim_trace` | `""` | Path(s) to ChampSim trace files (`.trace`, `.gz`, `.xz`). |
+| SMT Quantum | `--smt_quantum <N>` | `-smt_quantum <N>` | `4` (multi) / `0` (online) | Instructions per program per SMT round-robin turn. |
+| SMT Stop Policy | `--smt_stop <all\|any>` | — | `all` | Stop multi-trace SMT when `all` or `any` trace reaches EOF. |
 | Trace Format | `--format <fmt>` | `-champsim_format` | `auto` | `default`, `standard`, `cloudsuite`, or `auto`. |
 | CloudSuite Shortcut | `--is_cloudsuite` | `-is_cloudsuite` | `false` | Force 96-byte CloudSuite record layout. |
 | Max Instructions | `--max_instrs <N>` | `-max_instructions` | `1000000` | Stop simulation after N instructions (0 = all). |
@@ -466,4 +500,6 @@ When simulation finishes, `print_results()` displays a full breakdown across fou
    - Hits, misses, compulsory misses, and local/total miss rates across `L1I`, `L1D`, `L2`, and shared `L3/LLC`.
 7. **MMU, PTW & Page Walk Cache**:
    - Total 4KB / 2MB / 1GB page table walks, demand page faults, PWC hits/misses, and PTW memory traffic hitting or missing in the data cache hierarchy.
+8. **Per-VMA STLB & Leaf-PTE Breakdown (`[VMA_MMU_STATS]`)**:
+   - Per-VMA (online `/proc/<pid>/maps`) or per-1GB synthetic segment (offline ChampSim) breakdown of `data_accesses`, `unique_vpn`, `stlb_misses`, `leaf_pte_{l1d,l2,llc,dram}`, `compulsory_dram`, and `noncompulsory_dram`. Full definitions in [`clients/drprofile/METRICS_REFERENCE.md`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drprofile/METRICS_REFERENCE.md#14-o3-cpu--mmu-simulator-per-vma-translation-metrics-vma_mmu_stats).
 

@@ -33,8 +33,9 @@
 // Implementation header.
 #include "cpu/rob.h"
 
-// Provide formatting manipulators.
+// Provide formatting manipulators and set container.
 #include <iomanip>
+#include <unordered_set>
 
 // Open outer DynamoRIO namespace.
 namespace dynamorio {
@@ -74,6 +75,12 @@ rob_t::dispatch(const dyn_instruction_t &instr)
     // Push into the FIFO queue.
     entries_.push_back(entry);
     ++total_dispatches_;
+    size_t &pocc = pid_occupancy_[instr.pid];
+    ++pocc;
+    if (pocc > pid_peak_occupancy_[instr.pid]) {
+        pid_peak_occupancy_[instr.pid] = pocc;
+    }
+    ++tid_occupancy_[instr.tid];
     return true;
 }
 
@@ -100,50 +107,134 @@ rob_t::commit(size_t commit_width, uint64_t current_cycle,
     // Track count of instructions retired in this cycle.
     size_t count = 0;
 
-    // Retire up to commit_width instructions in strict program order from the front.
-    while (count < commit_width && !entries_.empty()) {
-        // Inspect the instruction at the head of the ROB.
-        auto &head = entries_.front();
-
-        // If the instruction at the head is not yet ready, or ready at a future cycle:
-        if (!head.ready_for_commit || head.instr.ready_cycle > current_cycle) {
-            // Head-of-line blocking: in-order retirement cannot proceed past an unready instruction!
-            head.head_stalled = true;
-            ++head_of_line_stalls_; // Record head-of-line stall cycle.
-            break;                  // Stop committing for this cycle.
+    // Fast single-thread path: strict FIFO retirement from ROB head.
+    if (tid_occupancy_.size() <= 1) {
+        while (count < commit_width && !entries_.empty()) {
+            auto &head = entries_.front();
+            if (!head.ready_for_commit || head.instr.ready_cycle > current_cycle) {
+                head.head_stalled = true;
+                ++head_of_line_stalls_;
+                break;
+            }
+            head.instr.commit_cycle = current_cycle;
+            head.instr.stage = pipeline_stage_t::STAGE_COMMIT;
+            memref_pid_t pid = head.instr.pid;
+            memref_tid_t tid = head.instr.tid;
+            committed_out.push_back(head.instr);
+            entries_.pop_front();
+            if (pid_occupancy_[pid] > 0) {
+                --pid_occupancy_[pid];
+            }
+            auto tit = tid_occupancy_.find(tid);
+            if (tit != tid_occupancy_.end()) {
+                if (--tit->second == 0) {
+                    tid_occupancy_.erase(tit);
+                }
+            }
+            ++count;
+            ++total_commits_;
         }
+        return count;
+    }
 
-        // Instruction is completed; record commit time.
-        head.instr.commit_cycle = current_cycle;
-        head.instr.stage = pipeline_stage_t::STAGE_COMMIT;
-
-        // Move the instruction to the retired output list.
-        committed_out.push_back(head.instr);
-        // Pop the retired instruction from the head of the ROB.
-        entries_.pop_front();
+    // Multi-thread SMT path: shared ROB capacity, per-thread in-order retirement!
+    std::unordered_set<memref_tid_t> blocked_tids;
+    for (auto it = entries_.begin(); it != entries_.end() && count < commit_width;) {
+        memref_tid_t tid = it->instr.tid;
+        if (blocked_tids.find(tid) != blocked_tids.end()) {
+            ++it;
+            continue;
+        }
+        if (!it->ready_for_commit || it->instr.ready_cycle > current_cycle) {
+            it->head_stalled = true;
+            blocked_tids.insert(tid);
+            ++it;
+            continue;
+        }
+        it->instr.commit_cycle = current_cycle;
+        it->instr.stage = pipeline_stage_t::STAGE_COMMIT;
+        memref_pid_t pid = it->instr.pid;
+        committed_out.push_back(it->instr);
+        it = entries_.erase(it);
+        if (pid_occupancy_[pid] > 0) {
+            --pid_occupancy_[pid];
+        }
+        auto tit = tid_occupancy_.find(tid);
+        if (tit != tid_occupancy_.end()) {
+            if (--tit->second == 0) {
+                tid_occupancy_.erase(tit);
+            }
+        }
         ++count;
         ++total_commits_;
     }
 
-    // Return the number of instructions committed in this cycle.
+    if (count == 0 && !entries_.empty()) {
+        ++head_of_line_stalls_;
+    }
     return count;
 }
 
 size_t
-rob_t::squash_after(uint64_t squashed_seq_id)
+rob_t::squash_after(uint64_t squashed_seq_id, memref_tid_t tid)
 {
-    // Track count of squashed entries.
     size_t count = 0;
 
-    // Remove all speculative instructions younger than squashed_seq_id from the back.
-    while (!entries_.empty() && entries_.back().instr.seq_id > squashed_seq_id) {
-        entries_.pop_back();
-        ++count;
-        ++total_squashes_;
+    if (tid < 0) {
+        while (!entries_.empty() && entries_.back().instr.seq_id > squashed_seq_id) {
+            memref_pid_t pid = entries_.back().instr.pid;
+            memref_tid_t etid = entries_.back().instr.tid;
+            entries_.pop_back();
+            if (pid_occupancy_[pid] > 0) {
+                --pid_occupancy_[pid];
+            }
+            auto tit = tid_occupancy_.find(etid);
+            if (tit != tid_occupancy_.end()) {
+                if (--tit->second == 0) {
+                    tid_occupancy_.erase(tit);
+                }
+            }
+            ++count;
+            ++total_squashes_;
+        }
+        return count;
     }
 
-    // Return count of instructions squashed.
+    // SMT TID-scoped squash: remove only younger speculative entries belonging to `tid`.
+    for (auto it = entries_.begin(); it != entries_.end();) {
+        if (it->instr.seq_id > squashed_seq_id && it->instr.tid == tid) {
+            memref_pid_t pid = it->instr.pid;
+            it = entries_.erase(it);
+            if (pid_occupancy_[pid] > 0) {
+                --pid_occupancy_[pid];
+            }
+            auto tit = tid_occupancy_.find(tid);
+            if (tit != tid_occupancy_.end()) {
+                if (--tit->second == 0) {
+                    tid_occupancy_.erase(tit);
+                }
+            }
+            ++count;
+            ++total_squashes_;
+        } else {
+            ++it;
+        }
+    }
     return count;
+}
+
+size_t
+rob_t::get_pid_occupancy(memref_pid_t pid) const
+{
+    auto it = pid_occupancy_.find(pid);
+    return (it != pid_occupancy_.end()) ? it->second : 0;
+}
+
+size_t
+rob_t::get_pid_peak_occupancy(memref_pid_t pid) const
+{
+    auto it = pid_peak_occupancy_.find(pid);
+    return (it != pid_peak_occupancy_.end()) ? it->second : 0;
 }
 
 void
@@ -170,6 +261,9 @@ rob_t::reset()
 {
     // Clear all in-flight entries and reset counters.
     entries_.clear();
+    pid_occupancy_.clear();
+    pid_peak_occupancy_.clear();
+    tid_occupancy_.clear();
     total_dispatches_ = 0;
     total_commits_ = 0;
     total_squashes_ = 0;

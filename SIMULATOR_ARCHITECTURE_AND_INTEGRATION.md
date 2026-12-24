@@ -108,6 +108,13 @@ The execution proceeds through the following sequential phases:
    - `page_fault_penalty = 2000`, `dram_latency = 150`
 5. **Tool Creation**: Calls [`cpu_simulator_create(knobs)`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/cpu/cpu_simulator.cpp#L830-L835), instantiating `cpu_simulator_t`.
 
+### Offline ChampSim & CloudSuite Trace Mode (`bin/sim_*` / `bin/run_cpu_sim`)
+The same `cpu_simulator_t` core also runs standalone without DynamoRIO instrumentation on **Standard 64-byte ChampSim** and **CloudSuite 96-byte** binary traces (`.trace`, `.gz`, `.xz`) via [`run_cpu_sim.cpp`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/cpu/run_cpu_sim.cpp) and [`champsim_reader.cpp`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/reader/champsim_reader.cpp):
+```bash
+./bin/sim_sector --config configs/sector.ini --trace /path/to/trace.gz --max_instrs 1000000 --stats_file results/stats_trace.log
+```
+In this mode, host `/proc/<pid>/maps` probing is disabled (`set_allow_proc_maps(false)`), so `[VMA_MMU_STATS]` deterministically attributes STLB misses and leaf-PTE cache/DRAM counts to 1 GB aligned `synthetic` regions. See [`scripts/README.md`](file:///media/pravesh/Storage/code/dyn/dynamorio/scripts/README.md#6-running-offline-champsim--cloudsuite-traces-binsim_--binrun_cpu_sim) and [`clients/drcachesim/simulator/cpu/README.md`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/cpu/README.md#52-running-saved-google-datacenter--champsim-traces-binrun_cpu_sim-binsim_) for full flag reference and examples.
+
 ---
 
 ## 3. Subsystem Breakdown
@@ -224,6 +231,8 @@ sequenceDiagram
   PTE reads are routed directly through `L1D -> L2 -> L3 -> DRAM`. If leaf PTEs are shared or cached, the walker hits in L1D in 4 cycles instead of going to DRAM.
 - **OS Demand Page Fault Penalty**:
   When a page is touched for the first time (`local_result.is_page_fault == true`), the walker adds `page_fault_penalty` (default 2,000 cycles) to the latency, accurately reflecting kernel page allocation, page clearing (`clear_page`), and exception servicing.
+- **Per-VMA STLB & Leaf-PTE Attribution ([`vma_mmu_tracker_t`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/mmu/vma_mmu_tracker.h))**:
+  Tracks every architectural data access, unique 4 KB VPN, data STLB miss, leaf-PTE cache hit level (`L1D`, `L2`, `LLC`, `DRAM`), and compulsory vs. non-compulsory DRAM leaf-PTE misses per VMA (discovered live from `/proc/<pid>/maps` or registered explicitly in offline/unit tests). Emits `[VMA_MMU_STATS]` in `stats_*.log`; see [`clients/drprofile/METRICS_REFERENCE.md`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drprofile/METRICS_REFERENCE.md#14-o3-cpu--mmu-simulator-per-vma-translation-metrics-vma_mmu_stats) for full metric definitions.
 
 ---
 
@@ -352,6 +361,19 @@ PWC misses, 4
 Avg PTW mem reads, 1.0031
 cpu0,ptw_level0, L1I,L1D,L2,LLC,DRAM
 cpu0,ptw_level0, 0, 1200, 30, 2, 62
+VMA tracked count, 23
+VMA data accesses, 4976658
+VMA unique vpn sum, 1275
+VMA stlb misses, 190
+VMA leaf pte l1d, 0
+VMA leaf pte l2, 0
+VMA leaf pte llc, 16
+VMA leaf pte dram, 174
+VMA compulsory dram, 174
+VMA noncompulsory dram, 0
+[VMA_MMU_STATS]
+vma_id, vma_type, vma_size, data_accesses, unique_vpn, stlb_misses, leaf_pte_l1d, leaf_pte_l2, leaf_pte_llc, leaf_pte_dram, compulsory_dram, noncompulsory_dram, path
+...
 completion_time, 2026-10-28 01:15:32
 duration, 00:24:18
 ```
@@ -369,6 +391,8 @@ duration, 00:24:18
 | **INI Parser** | [`clients/drcachesim/simulator/cpu/ini_parser.cpp`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/cpu/ini_parser.cpp) | Hierarchical INI lexing, unit conversion (`KB`, `MB`), nested includes, and fallback path discovery. |
 | **OoO Pipeline** | [`clients/drcachesim/simulator/cpu/cpu_core.cpp`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/cpu/cpu_core.cpp) | Cycle-level superscalar out-of-order execution pipeline, ROB, scoreboard, LSQ. |
 | **Hardware MMU** | [`clients/drcachesim/simulator/mmu/page_table_walker.cpp`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/mmu/page_table_walker.cpp) | 4-level radix PTW, Page Walk Cache, coupled L1D cache reads, and OS page fault penalty. |
+| **Per-VMA MMU Tracker** | [`clients/drcachesim/simulator/mmu/vma_mmu_tracker.cpp`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/mmu/vma_mmu_tracker.cpp) | Per-VMA data accesses, unique VPNs, STLB misses, and leaf-PTE L1D/L2/LLC/DRAM (compulsory vs. non-compulsory) stats. |
+| **ChampSim Trace Driver** | [`clients/drcachesim/simulator/cpu/run_cpu_sim.cpp`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/cpu/run_cpu_sim.cpp) / [`champsim_reader.cpp`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/reader/champsim_reader.cpp) | Standalone CLI driver and 64B/96B `.trace`/`.gz`/`.xz` reader for offline ChampSim and CloudSuite traces. |
 | **TLB Hierarchy** | [`clients/drcachesim/simulator/tlb.cpp`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/tlb.cpp) | L1 ITLB, L1 DTLB, and unified sectored L2 TLB (sector sizes 1, 2, 4, 8). |
 | **3-Level Cache** | [`clients/drcachesim/simulator/cpu/three_level_cache.cpp`](file:///media/pravesh/Storage/code/dyn/dynamorio/clients/drcachesim/simulator/cpu/three_level_cache.cpp) | Private L1I/L1D, unified L2, shared LLC, MSHR tables, and cache queues. |
 | **Build & Snapshot Script** | [`build.sh`](file:///media/pravesh/Storage/code/dyn/dynamorio/build.sh) | Builds distinct named simulator snapshots per INI config (`drrun -t sim_<cfg>` & `bin/sim_<cfg>`), apps, dataset, and tests, then generates jobs. |

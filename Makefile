@@ -42,6 +42,7 @@ SIM_SRCS := \
     clients/drcachesim/simulator/mmu/mmu_stats.cpp \
     clients/drcachesim/simulator/mmu/page_table_walker.cpp \
     clients/drcachesim/simulator/mmu/performance_model.cpp \
+    clients/drcachesim/simulator/mmu/vma_mmu_tracker.cpp \
     clients/drcachesim/simulator/cpu/mshr.cpp \
     clients/drcachesim/simulator/cpu/cache_queues.cpp \
     clients/drcachesim/simulator/cpu/ini_parser.cpp \

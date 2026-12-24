@@ -56,11 +56,36 @@ namespace drmemtrace { // DrMemtrace simulation namespace.
  * @brief Detailed outcome of a translation request through the TLB hierarchy.
  */
 struct tlb_access_result_t {
-    bool hit_l1 = false;         // True if satisfied by L1 TLB hit.
-    bool hit_l2 = false;         // True if satisfied by unified L2 TLB hit.
-    bool ptw_walk = false;       // True if required hardware Page Table Walk to memory.
-    bool is_page_fault = false;  // True if translation triggered a first-touch demand page fault.
-    uint64_t latency_cycles = 1; // Total translation latency in processor cycles.
+    static const uint8_t MAX_PTW_WALKS = 4;
+
+    tlb_access_result_t()
+        : hit_l1(false)
+        , hit_l2(false)
+        , ptw_walk(false)
+        , is_page_fault(false)
+        , latency_cycles(1)
+        , paddr(0)
+        , has_paddr(false)
+        , leaf_pte_hit_level(ptw_cache_hit_level_t::HIT_DRAM)
+        , num_ptw_walks(0)
+    {
+        for (uint8_t i = 0; i < MAX_PTW_WALKS; ++i) {
+            ptw_walk_addrs[i] = 0;
+            leaf_pte_hit_levels[i] = ptw_cache_hit_level_t::HIT_DRAM;
+        }
+    }
+
+    bool hit_l1;                 // True if satisfied by L1 TLB hit.
+    bool hit_l2;                 // True if satisfied by unified L2 TLB hit.
+    bool ptw_walk;               // True if required hardware Page Table Walk to memory.
+    bool is_page_fault;          // True if translation triggered a first-touch demand page fault.
+    uint64_t latency_cycles;     // Total translation latency in processor cycles.
+    addr_t paddr;                // Translated physical address for the starting byte.
+    bool has_paddr;              // True if `paddr` holds a resolved physical address.
+    ptw_cache_hit_level_t leaf_pte_hit_level; // Cache level serving last leaf PTE walk.
+    uint8_t num_ptw_walks;       // Number of PTW walks triggered by this request (handles cross-page).
+    addr_t ptw_walk_addrs[MAX_PTW_WALKS]; // Virtual address for each triggered PTW walk.
+    ptw_cache_hit_level_t leaf_pte_hit_levels[MAX_PTW_WALKS]; // Leaf-PTE level per walk.
 };
 
 /**

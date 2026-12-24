@@ -25,6 +25,10 @@ HEARTBEAT_OVERRIDE=""
 GUPS_MEM_OVERRIDE=""
 FAST_TIMING=0
 EXTRA_DR_ARGS=""
+SMT_APPS_SPEC=""
+SMT_TRACES_SPEC=""
+SMT_QUANTUM="4"
+MAX_INSTRS="1000000"
 APPEND=0
 LIST_ONLY=0
 
@@ -51,6 +55,12 @@ Options:
   --heartbeat <N>                 Override -heartbeat_interval
   --gups-mem <GB>                 Override GUPS table size in GB (0 = 256MB)
   --fast-timing                   Include -fast_timing flag in generated commands
+  --smt-apps "<mix1>,<mix2>"      Live multi-programmed SMT app mixes joined with '+'
+                                  (e.g. "btree+xsbench,btree+gups") run on 1 shared core via drrun
+  --smt-traces "<t1+t2>,<t3+t4>"  Offline ChampSim SMT trace mixes joined with '+'
+                                  (e.g. "/path/bc-0.trace.gz+/path/bfs-10.trace.gz")
+  --smt-quantum <N>               Instructions per program per SMT turn (default: 4)
+  --max-instrs <N>                Max total instructions for --smt-traces (default: 1000000; 0 = all)
   --extra-dr-args "<args>"        Additional flags appended to drrun before '--'
   --append                        Append generated jobs to existing output file
   --list                          List available configs, built simulators, apps, and presets
@@ -60,6 +70,8 @@ Examples:
   ./generate_jobs.sh                                        # Smoke jobs for all configs/*.ini
   ./generate_jobs.sh -c sector -p 30min -o jobs/sector.txt  # 30min jobs for configs/sector.ini
   ./generate_jobs.sh -c base,sector -a btree,gups -p large  # Compare base vs sector on BTree & GUPS
+  ./generate_jobs.sh -c base,sector --smt-apps "btree+xsbench" -p smoke -o jobs/smt_apps.txt
+  ./generate_jobs.sh -c base,sector --smt-traces "/media/pravesh/Storage/ALL_TRACES/bc-0.trace.gz+/media/pravesh/Storage/ALL_TRACES/bfs-10.trace.gz" --max-instrs 1000000 -o jobs/smt_traces.txt
   ./generate_jobs.sh --list                                 # Show configs, simulators, and presets
 EOF
     exit 0
@@ -162,6 +174,22 @@ while [[ $# -gt 0 ]]; do
         --fast-timing)
             FAST_TIMING=1
             shift
+            ;;
+        --smt-apps)
+            SMT_APPS_SPEC="$(echo "$2" | tr '[:upper:]' '[:lower:]')"
+            shift 2
+            ;;
+        --smt-traces)
+            SMT_TRACES_SPEC="$2"
+            shift 2
+            ;;
+        --smt-quantum)
+            SMT_QUANTUM="$2"
+            shift 2
+            ;;
+        --max-instrs)
+            MAX_INSTRS="$2"
+            shift 2
             ;;
         --extra-dr-args)
             EXTRA_DR_ARGS="$2"
@@ -355,41 +383,138 @@ for cfg in "${CONFIG_LIST[@]}"; do
         exp_label="${cfg_stem}"
     fi
 
-    for app in "${APP_LIST[@]}"; do
-        app_cmd="$(get_app_cmd "$app" "$PRESET")"
+    # 1. Standard single-app online jobs (skipped if only --smt-apps or --smt-traces was requested).
+    if [[ -z "$SMT_APPS_SPEC" && -z "$SMT_TRACES_SPEC" ]]; then
+        for app in "${APP_LIST[@]}"; do
+            app_cmd="$(get_app_cmd "$app" "$PRESET")"
 
-        sim_refs="${SIM_REFS_OVERRIDE:-$DEFAULT_SIM_REFS}"
-        # Keep smoke GUPS bounded by default so smoke runs complete quickly.
-        if [[ "$PRESET" == "smoke" && "$app" == "gups" && -z "$SIM_REFS_OVERRIDE" ]]; then
-            sim_refs="5000000"
-        fi
+            sim_refs="${SIM_REFS_OVERRIDE:-$DEFAULT_SIM_REFS}"
+            # Keep smoke GUPS bounded by default so smoke runs complete quickly.
+            if [[ "$PRESET" == "smoke" && "$app" == "gups" && -z "$SIM_REFS_OVERRIDE" ]]; then
+                sim_refs="5000000"
+            fi
 
-        exit_after="${EXIT_AFTER_OVERRIDE:-$DEFAULT_EXIT_AFTER}"
-        heartbeat="${HEARTBEAT_OVERRIDE:-$DEFAULT_HEARTBEAT}"
-        stats_file="${RESULTS_DIR}/stats_${PRESET}_${app}_${exp_label}.log"
+            exit_after="${EXIT_AFTER_OVERRIDE:-$DEFAULT_EXIT_AFTER}"
+            heartbeat="${HEARTBEAT_OVERRIDE:-$DEFAULT_HEARTBEAT}"
+            stats_file="${RESULTS_DIR}/stats_${PRESET}_${app}_${exp_label}.log"
 
-        cmd="./build/bin64/drrun -t ${tool_name}"
-        if [[ "$exit_after" != "0" && -n "$exit_after" ]]; then
-            cmd+=" -exit_after_tracing ${exit_after}"
-        fi
-        cmd+=" -simulator_type cpu -cpu_config ${cfg}"
-        if [[ "$sim_refs" != "0" && -n "$sim_refs" ]]; then
-            cmd+=" -sim_refs ${sim_refs}"
-        fi
-        if [[ "$heartbeat" != "0" && -n "$heartbeat" ]]; then
-            cmd+=" -heartbeat_interval ${heartbeat}"
-        fi
-        if [[ $FAST_TIMING -eq 1 ]]; then
-            cmd+=" -fast_timing"
-        fi
-        if [[ -n "$EXTRA_DR_ARGS" ]]; then
-            cmd+=" ${EXTRA_DR_ARGS}"
-        fi
-        cmd+=" -stats_file ${stats_file} -- ${app_cmd}"
+            cmd="./build/bin64/drrun -t ${tool_name}"
+            if [[ "$exit_after" != "0" && -n "$exit_after" ]]; then
+                cmd+=" -exit_after_tracing ${exit_after}"
+            fi
+            cmd+=" -simulator_type cpu -cpu_config ${cfg}"
+            if [[ "$sim_refs" != "0" && -n "$sim_refs" ]]; then
+                cmd+=" -sim_refs ${sim_refs}"
+            fi
+            if [[ "$heartbeat" != "0" && -n "$heartbeat" ]]; then
+                cmd+=" -heartbeat_interval ${heartbeat}"
+            fi
+            if [[ $FAST_TIMING -eq 1 ]]; then
+                cmd+=" -fast_timing"
+            fi
+            if [[ -n "$EXTRA_DR_ARGS" ]]; then
+                cmd+=" ${EXTRA_DR_ARGS}"
+            fi
+            cmd+=" -stats_file ${stats_file} -- ${app_cmd}"
 
-        echo "$cmd" >> "$OUT_FILE"
-        GENERATED_COUNT=$(( GENERATED_COUNT + 1 ))
-    done
+            echo "$cmd" >> "$OUT_FILE"
+            GENERATED_COUNT=$(( GENERATED_COUNT + 1 ))
+        done
+    fi
+
+    # 2. Live application-based SMT jobs (--smt-apps "btree+xsbench,...").
+    if [[ -n "$SMT_APPS_SPEC" ]]; then
+        IFS=',' read -ra SMT_MIXES <<< "$SMT_APPS_SPEC"
+        for mix in "${SMT_MIXES[@]}"; do
+            mix="$(echo "$mix" | xargs)"
+            [[ -n "$mix" ]] || continue
+            IFS='+' read -ra MIX_APPS <<< "$mix"
+            if [[ ${#MIX_APPS[@]} -lt 2 ]]; then
+                echo "Error: --smt-apps mix '${mix}' must join 2+ apps with '+' (e.g. btree+xsbench)" >&2
+                exit 1
+            fi
+            sh_parts=""
+            has_gups=0
+            for mapp in "${MIX_APPS[@]}"; do
+                mapp="$(echo "$mapp" | xargs)"
+                case "$mapp" in
+                    hello|btree|gups|hashjoin|xsbench) ;;
+                    *)
+                        echo "Error: Unknown app '${mapp}' in --smt-apps mix '${mix}'" >&2
+                        exit 1
+                        ;;
+                esac
+                [[ "$mapp" == "gups" ]] && has_gups=1
+                mcmd="$(get_app_cmd "$mapp" "$PRESET")"
+                sh_parts+="${mcmd} & "
+            done
+            sh_parts+="wait"
+
+            mix_label="$(sanitize_name "$mix")"
+            sim_refs="${SIM_REFS_OVERRIDE:-$DEFAULT_SIM_REFS}"
+            if [[ "$PRESET" == "smoke" && $has_gups -eq 1 && -z "$SIM_REFS_OVERRIDE" ]]; then
+                sim_refs="10000000"
+            fi
+            exit_after="${EXIT_AFTER_OVERRIDE:-$DEFAULT_EXIT_AFTER}"
+            heartbeat="${HEARTBEAT_OVERRIDE:-$DEFAULT_HEARTBEAT}"
+            stats_file="${RESULTS_DIR}/stats_smt_${PRESET}_${mix_label}_${exp_label}.log"
+
+            cmd="./build/bin64/drrun -t ${tool_name}"
+            if [[ "$exit_after" != "0" && -n "$exit_after" ]]; then
+                cmd+=" -exit_after_tracing ${exit_after}"
+            fi
+            cmd+=" -simulator_type cpu -cpu_config ${cfg} -smt_quantum ${SMT_QUANTUM}"
+            if [[ "$sim_refs" != "0" && -n "$sim_refs" ]]; then
+                cmd+=" -sim_refs ${sim_refs}"
+            fi
+            if [[ "$heartbeat" != "0" && -n "$heartbeat" ]]; then
+                cmd+=" -heartbeat_interval ${heartbeat}"
+            fi
+            if [[ $FAST_TIMING -eq 1 ]]; then
+                cmd+=" -fast_timing"
+            fi
+            if [[ -n "$EXTRA_DR_ARGS" ]]; then
+                cmd+=" ${EXTRA_DR_ARGS}"
+            fi
+            cmd+=" -stats_file ${stats_file} -- /bin/sh -c \"${sh_parts}\""
+
+            echo "$cmd" >> "$OUT_FILE"
+            GENERATED_COUNT=$(( GENERATED_COUNT + 1 ))
+        done
+    fi
+
+    # 3. Offline ChampSim trace-based SMT jobs (--smt-traces "t1.gz+t2.gz,...").
+    if [[ -n "$SMT_TRACES_SPEC" ]]; then
+        standalone_bin="./bin/run_cpu_sim"
+        if [[ -x "./bin/${exp_label}" ]]; then
+            standalone_bin="./bin/${exp_label}"
+        fi
+        IFS=',' read -ra TRACE_MIXES <<< "$SMT_TRACES_SPEC"
+        for tmix in "${TRACE_MIXES[@]}"; do
+            tmix="$(echo "$tmix" | xargs)"
+            [[ -n "$tmix" ]] || continue
+            IFS='+' read -ra MIX_TRACES <<< "$tmix"
+            trace_args=""
+            mix_label=""
+            for tpath in "${MIX_TRACES[@]}"; do
+                tpath="$(echo "$tpath" | xargs)"
+                [[ -n "$tpath" ]] || continue
+                trace_args+=" --trace ${tpath}"
+                tbase="$(basename "$tpath")"
+                tbase="${tbase%.gz}"; tbase="${tbase%.xz}"; tbase="${tbase%.trace}"; tbase="${tbase%.champsimtrace}"
+                tbase="$(sanitize_name "$tbase")"
+                if [[ -z "$mix_label" ]]; then
+                    mix_label="$tbase"
+                else
+                    mix_label+="_${tbase}"
+                fi
+            done
+            stats_file="${RESULTS_DIR}/stats_smt_trace_${mix_label}_${exp_label}.log"
+            cmd="${standalone_bin} --config ${cfg}${trace_args} --smt_quantum ${SMT_QUANTUM} --max_instrs ${MAX_INSTRS} --stats_file ${stats_file}"
+            echo "$cmd" >> "$OUT_FILE"
+            GENERATED_COUNT=$(( GENERATED_COUNT + 1 ))
+        done
+    fi
 done
 
 echo "[+] Generated ${GENERATED_COUNT} job(s) in: ${OUT_FILE} (preset: ${PRESET})"

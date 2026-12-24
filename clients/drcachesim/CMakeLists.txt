@@ -224,6 +224,7 @@ add_exported_library(drmemtrace_simulator STATIC
   simulator/mmu/mmu_stats.cpp
   simulator/mmu/page_table_walker.cpp
   simulator/mmu/performance_model.cpp
+  simulator/mmu/vma_mmu_tracker.cpp
   simulator/cpu/mshr.cpp
   simulator/cpu/cache_queues.cpp
   simulator/cpu/ini_parser.cpp

@@ -41,7 +41,8 @@
 
 // Provide standard integer types.
 #include <stdint.h>
-// Provide dynamic array container.
+// Provide dynamic array and hash map containers.
+#include <unordered_map>
 #include <vector>
 // Provide standard string class.
 #include <string>
@@ -68,6 +69,8 @@
 #include "tlb.h"
 // Provide hardware Page Table Walker.
 #include "mmu/page_table_walker.h"
+// Provide per-VMA MMU translation statistics tracker.
+#include "mmu/vma_mmu_tracker.h"
 
 // Open outer DynamoRIO namespace.
 namespace dynamorio {
@@ -114,6 +117,88 @@ struct cpu_core_knobs_t {
 };
 
 /**
+ * @brief Per-program (per-PID) shared-core resource accounting for SMT / multi-programmed runs.
+ */
+struct smt_pid_stats_t {
+    smt_pid_stats_t()
+        : pid(0)
+        , instructions_fetched(0)
+        , instructions_retired(0)
+        , loads(0)
+        , stores(0)
+        , branch_mispredicts(0)
+        , rob_dispatches(0)
+        , rob_full_stalls(0)
+        , lq_dispatches(0)
+        , lq_full_stalls(0)
+        , sq_dispatches(0)
+        , sq_full_stalls(0)
+        , lsq_forwardings(0)
+        , peak_rob_occupancy(0)
+        , peak_lq_occupancy(0)
+        , peak_sq_occupancy(0)
+        , l1i_hits(0)
+        , l1i_misses(0)
+        , l1d_hits(0)
+        , l1d_misses(0)
+        , l2_hits(0)
+        , l2_misses(0)
+        , llc_hits(0)
+        , llc_misses(0)
+        , dram_accesses(0)
+        , l1i_mshr_allocs(0)
+        , l1d_mshr_allocs(0)
+        , l2_mshr_allocs(0)
+        , l3_mshr_allocs(0)
+        , itlb_hits(0)
+        , itlb_misses(0)
+        , dtlb_hits(0)
+        , dtlb_misses(0)
+        , l2tlb_hits(0)
+        , l2tlb_misses(0)
+        , ptw_walks(0)
+    {
+    }
+
+    memref_pid_t pid;
+    int64_t instructions_fetched;
+    int64_t instructions_retired;
+    int64_t loads;
+    int64_t stores;
+    int64_t branch_mispredicts;
+    int64_t rob_dispatches;
+    int64_t rob_full_stalls;
+    int64_t lq_dispatches;
+    int64_t lq_full_stalls;
+    int64_t sq_dispatches;
+    int64_t sq_full_stalls;
+    int64_t lsq_forwardings;
+    size_t peak_rob_occupancy;
+    size_t peak_lq_occupancy;
+    size_t peak_sq_occupancy;
+    int64_t l1i_hits;
+    int64_t l1i_misses;
+    int64_t l1d_hits;
+    int64_t l1d_misses;
+    int64_t l2_hits;
+    int64_t l2_misses;
+    int64_t llc_hits;
+    int64_t llc_misses;
+    int64_t dram_accesses;
+    int64_t l1i_mshr_allocs;
+    int64_t l1d_mshr_allocs;
+    int64_t l2_mshr_allocs;
+    int64_t l3_mshr_allocs;
+    int64_t itlb_hits;
+    int64_t itlb_misses;
+    int64_t dtlb_hits;
+    int64_t dtlb_misses;
+    int64_t l2tlb_hits;
+    int64_t l2tlb_misses;
+    int64_t ptw_walks;
+};
+
+/**
  * @brief Out-of-Order CPU Core pipeline simulator.
  */
 class cpu_core_t {
@@ -133,7 +218,8 @@ public:
                tlb_t *itlb = nullptr,
                tlb_t *dtlb = nullptr,
                tlb_t *l2_tlb = nullptr,
-               page_table_walker_t *ptw = nullptr);
+               page_table_walker_t *ptw = nullptr,
+               vma_mmu_tracker_t *vma_mmu_tracker = nullptr);
 
     /**
      * @brief Destructor.
@@ -190,8 +276,32 @@ public:
     lsq_t &get_lsq() { return lsq_; }
     register_scoreboard_t &get_scoreboard() { return scoreboard_; }
     speculative_wrong_path_engine_t &get_wrong_path_engine() { return wrong_path_engine_; }
+    const std::unordered_map<memref_pid_t, smt_pid_stats_t> &get_pid_stats() const
+    {
+        return pid_stats_;
+    }
 
 private:
+    // Returns the per-thread architectural register scoreboard (aliasing `scoreboard_` for
+    // the primary thread so single-thread accessors stay backward compatible).
+    register_scoreboard_t &
+    get_scoreboard_for_tid(memref_tid_t tid);
+
+    // Records cache hit/miss and MSHR allocation deltas into per-PID SMT statistics.
+    void
+    record_pid_cache_outcome(memref_pid_t pid, bool is_instr,
+                             const cache_access_result_t &c_res,
+                             int64_t l1i_mshr_delta, int64_t l1d_mshr_delta,
+                             int64_t l2_mshr_delta, int64_t l3_mshr_delta);
+
+    // Records TLB/PTW hit/miss outcomes into per-PID SMT statistics.
+    void
+    record_pid_tlb_outcome(memref_pid_t pid, bool is_instr,
+                           const tlb_access_result_t &t_res);
+
+    // Returns mutable per-PID stats entry.
+    smt_pid_stats_t &
+    get_or_create_pid_stats(memref_pid_t pid);
     // Dispatches an instruction into the ROB, scoreboard, and LSQ, advancing cycles if stalled.
     void
     dispatch_instruction(dyn_instruction_t &instr);
@@ -210,6 +320,7 @@ private:
     tlb_t *dtlb_;                              // L1 Data TLB.
     tlb_t *l2_tlb_;                            // Unified L2 TLB.
     page_table_walker_t *ptw_;                 // Hardware Page Table Walker.
+    vma_mmu_tracker_t *vma_mmu_tracker_;       // Optional shared per-VMA MMU stats tracker.
 
     branch_predictor_t branch_predictor_;      // Front-End BTB & Branch Predictor.
     register_scoreboard_t scoreboard_;         // Register Dependency Scoreboard.
@@ -221,7 +332,11 @@ private:
     uint64_t current_cycle_ = 1;               // Current processor clock cycle.
     uint64_t next_seq_id_ = 1;                 // Sequence ID counter for dynamic instructions.
     uint64_t branch_recovery_until_cycle_ = 0; // Front-End stall horizon during branch flush.
-    addr_t last_pc_ = 0;                       // Previous instruction PC for branch ground truth.
+    bool has_primary_tid_ = false;             // True once primary TID binds to `scoreboard_`.
+    memref_tid_t primary_tid_ = 0;             // Primary TID aliased to `scoreboard_`.
+    std::unordered_map<memref_tid_t, register_scoreboard_t> smt_scoreboards_; // Extra SMT thread scoreboards.
+    std::unordered_map<memref_tid_t, addr_t> last_pc_by_tid_; // Per-thread previous PC for branch ground truth.
+    std::unordered_map<memref_pid_t, smt_pid_stats_t> pid_stats_; // Per-PID shared-core SMT stats.
 
     // Statistics counters.
     int64_t total_instructions_fetched_ = 0;   // Instructions fetched into pipeline.

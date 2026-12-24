@@ -330,6 +330,9 @@ analyzer_multi_t::create_analysis_tool_from_options(const std::string &tool)
         if (op_fast_timing.specified()) {
             knobs.fast_timing = op_fast_timing.get_value(); // Override fast analytical queuing timing engine.
         }
+        if (op_smt_quantum.specified()) {
+            knobs.smt_quantum = op_smt_quantum.get_value(); // Override SMT round-robin interleaving quantum.
+        }
         if (op_heartbeat_interval.specified()) {
             knobs.heartbeat_interval = op_heartbeat_interval.get_value(); // Override heartbeat interval.
         }

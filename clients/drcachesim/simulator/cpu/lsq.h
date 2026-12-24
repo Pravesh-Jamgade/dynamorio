@@ -40,8 +40,9 @@
 
 // Provide standard integer types.
 #include <stdint.h>
-// Provide dynamic array and deque containers.
+// Provide dynamic array, deque, and hash map containers.
 #include <deque>
+#include <unordered_map>
 #include <vector>
 // Provide standard string class.
 #include <string>
@@ -131,7 +132,8 @@ public:
      */
     bool
     check_store_forwarding(uint64_t load_seq_id, addr_t load_addr, size_t load_size,
-                           uint64_t &forwarding_store_seq_id);
+                           uint64_t &forwarding_store_seq_id,
+                           memref_pid_t load_pid = -1);
 
     /**
      * @brief Marks an in-flight store as committed by the ROB, ready to drain into L1D cache.
@@ -165,7 +167,7 @@ public:
      * @param squashed_seq_id Sequence ID of the mispredicted branch.
      */
     void
-    squash_after(uint64_t squashed_seq_id);
+    squash_after(uint64_t squashed_seq_id, memref_tid_t tid = -1);
 
     /**
      * @brief Prints formatted LSQ statistics (loads, stores, forwardings, buffer stalls).
@@ -188,12 +190,19 @@ public:
     int64_t total_loads_dispatched() const { return total_loads_dispatched_; } // Total dispatched loads.
     int64_t total_stores_dispatched() const { return total_stores_dispatched_; } // Total dispatched stores.
     int64_t store_forwardings() const { return store_forwardings_; } // Store to load forwardings.
+    size_t get_pid_lq_peak_occupancy(memref_pid_t pid) const; // Peak shared LQ slots held by PID.
+    size_t get_pid_sq_peak_occupancy(memref_pid_t pid) const; // Peak shared SQ slots held by PID.
 
 private:
     size_t lq_capacity_;                 // Maximum entries in the Load Queue.
     size_t sq_capacity_;                 // Maximum entries in the Store Queue.
     std::deque<lq_entry_t> lq_entries_;  // FIFO Load Queue.
     std::deque<sq_entry_t> sq_entries_;  // FIFO Store Queue.
+    std::unordered_map<memref_pid_t, size_t> pid_lq_occupancy_;
+    std::unordered_map<memref_pid_t, size_t> pid_lq_peak_;
+    std::unordered_map<memref_pid_t, size_t> pid_sq_occupancy_;
+    std::unordered_map<memref_pid_t, size_t> pid_sq_peak_;
+    std::unordered_map<memref_tid_t, size_t> sq_tid_occupancy_;
 
     // Statistics counters.
     int64_t total_loads_dispatched_ = 0;   // Total load instructions entered into LQ.

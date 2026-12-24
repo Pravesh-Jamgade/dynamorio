@@ -1583,7 +1583,9 @@ unit_test_sector_l2_tlb()
     unsigned int sets_s8 = baseline_entries / (8 * assoc);                          // 1536 / 48 = 32 sets.
     assert(sets_s8 == 32);                                                          // Verify 32x6.
 
-    // 2. Functional Verification of Sector=8: Leaf PTE block pre-allocation (0..7 sharing entry_offset / 8).
+    // 2. Functional Verification of Sector=8:
+    //    (a) Unmapped sibling PTEs MUST remain invalid in the sector block and MISS when accessed.
+    //    (b) Already-valid (present) sibling PTEs in the radix page table ARE co-allocated and HIT.
     cpu_simulator_knobs_t knobs;                                                    // Instantiate configuration knobs.
     knobs.num_cores = 1;                                                            // Single CPU core.
     knobs.enable_wrong_path = false;                                                // Disable speculative wrong-path for deterministic test.
@@ -1593,39 +1595,62 @@ unit_test_sector_l2_tlb()
 
     cpu_simulator_t sim(knobs);                                                     // Instantiate O3 CPU simulator.
     const memref_pid_t pid = 7777;                                                  // Test process identifier.
-
-    // Access page 0 (vaddr = 0x400000, leaf entry_offset = 0).
-    // This is a cold miss: triggers 1 page table walk and places all 8 PTEs (0..7) into the sector block.
-    assert(sim.process_memref(generate_mem_ref(0x400000, 0x400000, pid, 1, TRACE_TYPE_INSTR))); // Access page 0.
-
-    // Query core 0's L2 TLB.
     tlb_t *l2_tlb = sim.get_l2_tlb(0);                                              // Retrieve L2 TLB pointer.
     assert(l2_tlb != nullptr);                                                       // Verify non-null.
     assert(l2_tlb->get_sector_size() == 8);                                         // Verify sector size is 8.
-    // L2 TLB must record 1 compulsory miss on page 0.
-    assert(l2_tlb->get_stats()->get_metric(metric_name_t::MISSES) == 1);            // Verify 1 miss.
+    tlb_stats_t *l2_stats = (tlb_stats_t *)l2_tlb->get_stats();
 
-    // Access pages 1 through 7 (vaddrs 0x401000 through 0x407000).
-    // These share entry_offset / 8 == 0 with page 0 and were co-allocated into the same sector!
-    for (int p = 1; p < 8; ++p) {                                                   // Iterate sibling pages 1..7.
-        addr_t vaddr = 0x400000ULL + static_cast<addr_t>(p) * 4096ULL;              // Compute sibling page address.
-        assert(sim.process_memref(generate_mem_ref(vaddr, vaddr, pid, 1, TRACE_TYPE_INSTR))); // Access sibling page.
+    // (a) Unmapped sector 0x400000..0x407000:
+    // Access page 0: compulsory miss & demand fault. Sub-entry 0 becomes VALID; sub-entries 1..7 stay INVALID!
+    assert(sim.process_memref(generate_mem_ref(0x400000, 0x400000, pid, 1, TRACE_TYPE_INSTR)));
+    assert(l2_tlb->get_stats()->get_metric(metric_name_t::MISSES) == 1);
+    assert(l2_stats->get_sector_tag_misses() == 1);
+    assert(l2_stats->get_sector_subentry_misses() == 0);
+
+    // Access unmapped sibling page 1 (0x401000): sector tag matches, but sub-entry 1 is INVALID!
+    // Must MISS in L2 TLB (sector sub-entry miss) and perform a real PTW / demand fault!
+    assert(sim.process_memref(generate_mem_ref(0x401000, 0x401000, pid, 1, TRACE_TYPE_INSTR)));
+    assert(l2_tlb->get_stats()->get_metric(metric_name_t::MISSES) == 2);
+    assert(l2_stats->get_sector_subentry_misses() == 1);
+
+    // (b) Pre-mapped sector 0x500000..0x507000 (simulating steady-state valid PTEs in page table):
+    radix_page_table_t *pt = sim.get_address_space_manager()->get_or_create_page_table(pid);
+    for (int p = 0; p < 8; ++p) {
+        addr_t va = 0x500000ULL + static_cast<addr_t>(p) * 4096ULL;
+        addr_t pa = 0x9000000ULL + static_cast<addr_t>(p) * 4096ULL;
+        assert(pt->map_page(va, pa, page_size_kind_t::PAGE_SIZE_4KB, true));
     }
+    // Also map a sparse sector 0x508000..0x50f000 with ONLY pages 0 (0x508000) and 2 (0x50a000) valid:
+    assert(pt->map_page(0x508000ULL, 0x9010000ULL, page_size_kind_t::PAGE_SIZE_4KB, true));
+    assert(pt->map_page(0x50a000ULL, 0x9012000ULL, page_size_kind_t::PAGE_SIZE_4KB, true));
 
-    // All sibling accesses 1..7 must HIT in the L2 TLB without page table walks!
-    assert(l2_tlb->get_stats()->get_metric(metric_name_t::HITS) == 7);              // Verify exactly 7 L2 TLB hits!
-    assert(l2_tlb->get_stats()->get_metric(metric_name_t::MISSES) == 1);            // Miss count remains 1!
+    int64_t m0 = l2_tlb->get_stats()->get_metric(metric_name_t::MISSES);
+    int64_t h0 = l2_tlb->get_stats()->get_metric(metric_name_t::HITS);
 
-    // Access page 8 (vaddr = 0x408000, leaf entry_offset = 8, entry_offset / 8 == 1).
-    // This belongs to the next sector: triggers a 2nd miss and co-allocates pages 8..15.
-    assert(sim.process_memref(generate_mem_ref(0x408000, 0x408000, pid, 1, TRACE_TYPE_INSTR))); // Access page 8.
-    assert(l2_tlb->get_stats()->get_metric(metric_name_t::MISSES) == 2);            // Miss count becomes 2.
+    // Access page 0 of pre-mapped sector 0x500000: 1 L2 TLB miss, co-allocates ALL 8 valid PTEs (0..7)!
+    assert(sim.process_memref(generate_mem_ref(0x500000, 0x500000, pid, 1, TRACE_TYPE_INSTR)));
+    assert(l2_tlb->get_stats()->get_metric(metric_name_t::MISSES) == m0 + 1);
 
-    // Access page 9 (vaddr = 0x409000, leaf entry_offset = 9, entry_offset / 8 == 1).
-    // This is a sibling in sector 1: must HIT!
-    assert(sim.process_memref(generate_mem_ref(0x409000, 0x409000, pid, 1, TRACE_TYPE_INSTR))); // Access page 9.
-    assert(l2_tlb->get_stats()->get_metric(metric_name_t::HITS) == 8);              // Hit count becomes 8!
-    assert(l2_tlb->get_stats()->get_metric(metric_name_t::MISSES) == 2);            // Miss count remains 2!
+    // Access sibling pages 1..7 (0x501000..0x507000): ALL 7 must HIT in L2 TLB!
+    for (int p = 1; p < 8; ++p) {
+        addr_t vaddr = 0x500000ULL + static_cast<addr_t>(p) * 4096ULL;
+        assert(sim.process_memref(generate_mem_ref(vaddr, vaddr, pid, 1, TRACE_TYPE_INSTR)));
+    }
+    assert(l2_tlb->get_stats()->get_metric(metric_name_t::HITS) == h0 + 7);
+    assert(l2_tlb->get_stats()->get_metric(metric_name_t::MISSES) == m0 + 1);
+
+    // Access sparse sector 0x508000: page 0 misses and co-allocates page 2 (valid), leaving page 1 INVALID!
+    assert(sim.process_memref(generate_mem_ref(0x508000, 0x508000, pid, 1, TRACE_TYPE_INSTR)));
+    assert(l2_tlb->get_stats()->get_metric(metric_name_t::MISSES) == m0 + 2);
+    // Page 2 (0x50a000) was valid in page table -> must HIT in L2 TLB!
+    assert(sim.process_memref(generate_mem_ref(0x50a000, 0x50a000, pid, 1, TRACE_TYPE_INSTR)));
+    assert(l2_tlb->get_stats()->get_metric(metric_name_t::HITS) == h0 + 8);
+    assert(l2_tlb->get_stats()->get_metric(metric_name_t::MISSES) == m0 + 2);
+    // Page 1 (0x509000) was NOT valid in page table -> must MISS (sub-entry invalid miss)!
+    int64_t sub_before = l2_stats->get_sector_subentry_misses();
+    assert(sim.process_memref(generate_mem_ref(0x509000, 0x509000, pid, 1, TRACE_TYPE_INSTR)));
+    assert(l2_tlb->get_stats()->get_metric(metric_name_t::MISSES) == m0 + 3);
+    assert(l2_stats->get_sector_subentry_misses() == sub_before + 1);
 
     // 3. Test Invalid PTE handling in Sectored TLB using an external pagemap (v2p) map.
     // In this scenario:
@@ -1810,6 +1835,11 @@ unit_test_realistic_tlb_and_cache_miss_latencies()
     tlb_t *dtlb = sim.get_dtlb(0);                                                  // Retrieve core 0 DTLB.
     assert(dtlb != nullptr);                                                         // Verify non-null DTLB.
 
+    // Pre-map 0x300000 and 0x301000 in the page table (valid PTEs), leaving 0x302000 unmapped!
+    radix_page_table_t *pt = sim.get_address_space_manager()->get_or_create_page_table(9999);
+    assert(pt->map_page(0x300000ULL, 0x8000000ULL, page_size_kind_t::PAGE_SIZE_4KB, true));
+    assert(pt->map_page(0x301000ULL, 0x8001000ULL, page_size_kind_t::PAGE_SIZE_4KB, true));
+
     // 2. Perform first access to virtual page 0x300000 (PTE 0 in sector 0x300000..0x307000).
     memref_t ref1 = {};                                                             // Initialize memref.
     ref1.data.type = TRACE_TYPE_READ;                                               // Read type.
@@ -1827,11 +1857,11 @@ unit_test_realistic_tlb_and_cache_miss_latencies()
     // Total latency must reflect L1 hit (1) + L2 probe (9) + PTW latency (>= 184).
     assert(res1.latency_cycles >= 194);                                             // Translation latency >= 194 cycles.
 
-    // 3. Perform second access to virtual page 0x301000 (PTE 1 in same sector block).
+    // 3. Perform second access to virtual page 0x301000 (valid sibling PTE 1 in same sector block).
     memref_t ref2 = ref1;                                                           // Copy ref template.
-    ref2.data.addr = 0x301000ULL;                                                   // Adjacent page in same sector.
+    ref2.data.addr = 0x301000ULL;                                                   // Adjacent mapped page in same sector.
     tlb_access_result_t res2 = dtlb->request_with_latency(ref2);                    // Request translation.
-    // L1 DTLB misses, BUT L2 TLB hits due to sector co-allocation from first walk!
+    // L1 DTLB misses, BUT L2 TLB hits due to sector co-allocation of the valid sibling PTE!
     assert(!res2.hit_l1);                                                           // Miss in L1 DTLB.
     assert(res2.hit_l2);                                                            // Hit in L2 TLB!
     assert(!res2.ptw_walk);                                                         // Bypassed PTW walk!
@@ -1842,6 +1872,16 @@ unit_test_realistic_tlb_and_cache_miss_latencies()
     tlb_access_result_t res3 = dtlb->request_with_latency(ref2);                    // Request translation.
     assert(res3.hit_l1);                                                            // Hit in L1 DTLB!
     assert(res3.latency_cycles == 1);                                               // Exact 1-cycle L1 DTLB hit latency!
+
+    // 5. Access unmapped sibling page 0x302000 (PTE 2 was invalid in page table):
+    //    Sector slot 2 was kept INVALID, so it MUST miss L2 TLB and trigger a PTW + page fault!
+    memref_t ref4 = ref1;
+    ref4.data.addr = 0x302000ULL;
+    tlb_access_result_t res4 = dtlb->request_with_latency(ref4);
+    assert(!res4.hit_l1);
+    assert(!res4.hit_l2);
+    assert(res4.ptw_walk);
+    assert(res4.is_page_fault);
 }
 
 // Test 20: Operating System Demand Page Fault Penalty and Core Stall Modeling.
@@ -1905,6 +1945,253 @@ unit_test_page_fault_penalty()
     assert(core->page_fault_stall_cycles() >= 2500);                                 // Verified page fault stall counter!
 }
 
+// Test 21: Per-VMA STLB Miss and Leaf-PTE Cache-Level Breakdown Tracker.
+static void
+unit_test_vma_mmu_stats()
+{
+    // 1. Configure a small deterministic CPU/MMU/cache hierarchy so we can trigger
+    //    compulsory DRAM leaf-PTE misses, L1D leaf-PTE hits (sibling PTE on same 64B line),
+    //    and non-compulsory DRAM leaf-PTE misses after TLB + cache eviction.
+    cpu_simulator_knobs_t knobs;
+    knobs.num_cores = 1;
+    knobs.enable_wrong_path = false;
+    knobs.l2_tlb_sector_size = 1;
+    knobs.l2_tlb_entries = 16;
+    knobs.l2_tlb_assoc = 2;
+    knobs.l1d_size = 4096;
+    knobs.l1d_assoc = 2;
+    knobs.l2_size = 8192;
+    knobs.l2_assoc = 2;
+    knobs.l3_size = 16384;
+    knobs.l3_assoc = 2;
+    cpu_simulator_t sim(knobs);
+
+    vma_mmu_tracker_t *tracker = sim.get_vma_mmu_tracker();
+    assert(tracker != nullptr);
+
+    const memref_pid_t pid = 4242;
+    uint64_t vma1_id = tracker->register_vma(pid, 0x10000000ULL, 0x10200000ULL, "anon", "[anon]");
+    uint64_t vma2_id = tracker->register_vma(pid, 0x20000000ULL, 0x20040000ULL, "stack", "[stack]");
+    assert(vma1_id == 1);
+    assert(vma2_id == 2);
+
+    auto make_read = [pid](addr_t addr) {
+        memref_t ref = {};
+        ref.data.type = TRACE_TYPE_READ;
+        ref.data.pid = pid;
+        ref.data.tid = 1;
+        ref.data.addr = addr;
+        ref.data.size = 8;
+        ref.data.pc = 0x400100ULL;
+        return ref;
+    };
+
+    // 2. First access to page P0 in vma1: STLB miss + cold leaf PTE -> compulsory_dram.
+    assert(sim.process_memref(make_read(0x10000000ULL)));
+    const vma_mmu_stats_t *s1 = tracker->get_vma_stats(vma1_id);
+    assert(s1 != nullptr);
+    assert(s1->vma_type == "anon");
+    assert(s1->vma_size == 0x200000ULL);
+    assert(s1->data_accesses == 1);
+    assert(s1->unique_vpn() == 1);
+    assert(s1->stlb_misses == 1);
+    assert(s1->leaf_pte_dram == 1);
+    assert(s1->compulsory_dram == 1);
+    assert(s1->noncompulsory_dram == 0);
+    assert(s1->leaf_pte_l1d == 0);
+
+    // 3. Re-access P0: hits L1 DTLB (no STLB miss).
+    assert(sim.process_memref(make_read(0x10000000ULL)));
+    assert(s1->data_accesses == 2);
+    assert(s1->unique_vpn() == 1);
+    assert(s1->stlb_misses == 1);
+
+    // 4. Access sibling page P1 (0x10001000) sharing the same 64B leaf-PTE cache line as P0:
+    //    STLB miss (sector_size=1), leaf PTE served by L1D!
+    assert(sim.process_memref(make_read(0x10001000ULL)));
+    assert(s1->data_accesses == 3);
+    assert(s1->unique_vpn() == 2);
+    assert(s1->stlb_misses == 2);
+    assert(s1->leaf_pte_l1d == 1);
+    assert(s1->leaf_pte_dram == 1);
+    assert(s1->compulsory_dram == 1);
+    assert(s1->noncompulsory_dram == 0);
+
+    // 5. Thrash L1 DTLB (32 entries), L2 TLB (12 entries), and L1D/L2/L3 caches (max 16KB)
+    //    using 64 distinct pages and 64KB of data cache lines in vma2.
+    for (int page = 0; page < 64; ++page) {
+        addr_t page_base = 0x20000000ULL + static_cast<addr_t>(page) * 4096ULL;
+        for (int line = 0; line < 16; ++line) {
+            assert(sim.process_memref(make_read(page_base + static_cast<addr_t>(line) * 64ULL)));
+        }
+    }
+
+    // 6. Re-access P0 in vma1: P0 was already seen, evicted from TLBs AND leaf-PTE evicted from LLC!
+    //    Must record a non-compulsory DRAM leaf-PTE miss!
+    assert(sim.process_memref(make_read(0x10000000ULL)));
+    assert(s1->data_accesses == 4);
+    assert(s1->unique_vpn() == 2);
+    assert(s1->stlb_misses == 3);
+    assert(s1->leaf_pte_dram == 2);
+    assert(s1->compulsory_dram == 1);
+    assert(s1->noncompulsory_dram == 1);
+
+    // 7. Verify exact conservation invariants on vma1, vma2, and aggregate totals.
+    const vma_mmu_stats_t *s2 = tracker->get_vma_stats(vma2_id);
+    assert(s2 != nullptr);
+    assert(s2->vma_type == "stack");
+    assert(s2->vma_size == 0x40000ULL);
+    assert(s2->data_accesses == 64 * 16);
+    assert(s2->unique_vpn() == 64);
+    assert(s2->leaf_pte_l1d + s2->leaf_pte_l2 + s2->leaf_pte_llc + s2->leaf_pte_dram == s2->stlb_misses);
+    assert(s2->compulsory_dram + s2->noncompulsory_dram == s2->leaf_pte_dram);
+    assert(s2->compulsory_dram <= s2->unique_vpn());
+
+    vma_mmu_totals_t totals = tracker->compute_totals();
+    assert(totals.active_vma_count == 2);
+    assert(totals.data_accesses == s1->data_accesses + s2->data_accesses);
+    assert(totals.stlb_misses == s1->stlb_misses + s2->stlb_misses);
+    assert(totals.leaf_pte_l1d + totals.leaf_pte_l2 + totals.leaf_pte_llc + totals.leaf_pte_dram ==
+           totals.stlb_misses);
+    assert(totals.compulsory_dram + totals.noncompulsory_dram == totals.leaf_pte_dram);
+
+    // 8. Verify direct L2 and LLC leaf-PTE attribution on a standalone tracker.
+    vma_mmu_tracker_t direct;
+    uint64_t dvma = direct.register_vma(7, 0x50000000ULL, 0x50010000ULL, "file", "/bin/test");
+    tlb_access_result_t r_l2;
+    r_l2.ptw_walk = true;
+    r_l2.num_ptw_walks = 1;
+    r_l2.ptw_walk_addrs[0] = 0x50000000ULL;
+    r_l2.leaf_pte_hit_levels[0] = ptw_cache_hit_level_t::HIT_L2;
+    direct.record_data_access(7, 0x50000000ULL, 8, r_l2);
+
+    tlb_access_result_t r_llc;
+    r_llc.ptw_walk = true;
+    r_llc.num_ptw_walks = 1;
+    r_llc.ptw_walk_addrs[0] = 0x50001000ULL;
+    r_llc.leaf_pte_hit_levels[0] = ptw_cache_hit_level_t::HIT_L3;
+    direct.record_data_access(7, 0x50001000ULL, 8, r_llc);
+
+    const vma_mmu_stats_t *ds = direct.get_vma_stats(dvma);
+    assert(ds != nullptr);
+    assert(ds->data_accesses == 2);
+    assert(ds->unique_vpn() == 2);
+    assert(ds->stlb_misses == 2);
+    assert(ds->leaf_pte_l2 == 1);
+    assert(ds->leaf_pte_llc == 1);
+    assert(ds->leaf_pte_dram == 0);
+
+    // 9. Verify CSV output contains [VMA_MMU_STATS] header and all required columns.
+    std::ostringstream csv_out;
+    sim.print_csv_stats(csv_out);
+    std::string csv_str = csv_out.str();
+    assert(csv_str.find("[VMA_MMU_STATS]") != std::string::npos);
+    assert(csv_str.find("vma_id, vma_type, vma_size, data_accesses, unique_vpn, stlb_misses") !=
+           std::string::npos);
+    assert(csv_str.find("leaf_pte_l2, leaf_pte_llc, leaf_pte_dram, compulsory_dram, noncompulsory_dram") !=
+           std::string::npos);
+}
+
+// Test 22: Multi-Programmed Single-Core SMT Resource Sharing & Isolation.
+static void
+unit_test_smt_multiprogrammed()
+{
+    cpu_simulator_knobs_t knobs;
+    knobs.num_cores = 1;
+    knobs.enable_wrong_path = false;
+    knobs.smt_quantum = 2; // Enable online round-robin SMT interleaver (2 instrs/turn).
+    cpu_simulator_t sim(knobs);
+    sim.get_vma_mmu_tracker()->set_allow_proc_maps(false);
+
+    const memref_pid_t pid_a = 101;
+    const memref_pid_t pid_b = 202;
+    sim.register_program_name(pid_a, "prog_A");
+    sim.register_program_name(pid_b, "prog_B");
+
+    auto make_instr = [](memref_pid_t pid, memref_tid_t tid, addr_t pc) {
+        memref_t r = {};
+        r.instr.type = TRACE_TYPE_INSTR;
+        r.instr.pid = pid;
+        r.instr.tid = tid;
+        r.instr.addr = pc;
+        r.instr.size = 4;
+        return r;
+    };
+    auto make_mem = [](memref_pid_t pid, memref_tid_t tid, addr_t pc, addr_t addr, trace_type_t type) {
+        memref_t r = {};
+        r.data.type = type;
+        r.data.pid = pid;
+        r.data.tid = tid;
+        r.data.pc = pc;
+        r.data.addr = addr;
+        r.data.size = 8;
+        return r;
+    };
+
+    // Stream 6 sequential instructions from prog_A (including a store & load at VA 0x7fff0000
+    // and load at VA 0x10000000), then 6 sequential instructions from prog_B touching the
+    // EXACT SAME virtual addresses (0x7fff0000 and 0x10000000) to test isolation!
+    for (int i = 0; i < 6; ++i) {
+        addr_t pc_a = 0x400000ULL + static_cast<addr_t>(i * 4);
+        assert(sim.process_memref(make_instr(pid_a, pid_a, pc_a)));
+        if (i == 1) {
+            assert(sim.process_memref(make_mem(pid_a, pid_a, pc_a, 0x7fff0000ULL, TRACE_TYPE_WRITE)));
+        } else if (i == 2) {
+            assert(sim.process_memref(make_mem(pid_a, pid_a, pc_a, 0x10000000ULL, TRACE_TYPE_READ)));
+        }
+    }
+    for (int i = 0; i < 6; ++i) {
+        addr_t pc_b = 0x800000ULL + static_cast<addr_t>(i * 4);
+        assert(sim.process_memref(make_instr(pid_b, pid_b, pc_b)));
+        if (i == 1) {
+            // Same VA as prog_A's in-flight store: must NOT forward across PIDs!
+            assert(sim.process_memref(make_mem(pid_b, pid_b, pc_b, 0x7fff0000ULL, TRACE_TYPE_READ)));
+        } else if (i == 2) {
+            // Same VA as prog_A's cached load: must translate to distinct PADDR and MISS L1D & TLB!
+            assert(sim.process_memref(make_mem(pid_b, pid_b, pc_b, 0x10000000ULL, TRACE_TYPE_READ)));
+        }
+    }
+
+    sim.flush_smt_buffers();
+    cpu_core_t *core0 = sim.get_core(0);
+    assert(core0 != nullptr);
+    core0->flush_and_drain_pipeline();
+
+    const auto &pstats = core0->get_pid_stats();
+    assert(pstats.size() == 2);
+    const smt_pid_stats_t &sa = pstats.at(pid_a);
+    const smt_pid_stats_t &sb = pstats.at(pid_b);
+
+    // 1. Both programs ran and retired all instructions/memops without bogus branch mispredicts.
+    assert(sa.instructions_fetched == 6);
+    assert(sb.instructions_fetched == 6);
+    assert(sa.branch_mispredicts == 0);
+    assert(sb.branch_mispredicts == 0);
+    assert(sa.stores == 1 && sa.loads == 1);
+    assert(sb.stores == 0 && sb.loads == 2);
+
+    // 2. PID-isolated LSQ forwarding: prog_B must NOT forward from prog_A's store at same VA!
+    assert(sb.lsq_forwardings == 0);
+
+    // 3. Physical cache & PID-tagged TLB isolation: both of prog_B's loads at prog_A's VAs
+    //    must miss DTLB, L2 TLB, and L1D (no false VA aliasing!), plus 1 cold ITLB miss.
+    assert(sb.itlb_misses == 1);
+    assert(sb.dtlb_misses == 2);
+    assert(sb.l2tlb_misses == 3);
+    assert(sb.l1d_misses == 2);
+    assert(sa.peak_rob_occupancy >= 1);
+    assert(sb.peak_rob_occupancy >= 1);
+
+    // 4. Verify [SMT_PER_PROGRAM_STATS] CSV section includes both programs.
+    std::ostringstream csv_out;
+    sim.print_csv_stats(csv_out);
+    std::string csv_str = csv_out.str();
+    assert(csv_str.find("SMT programs count, 2") != std::string::npos);
+    assert(csv_str.find("[SMT_PER_PROGRAM_STATS]") != std::string::npos);
+    assert(csv_str.find("101, prog_A,") != std::string::npos);
+    assert(csv_str.find("202, prog_B,") != std::string::npos);
+}
+
 // Entry point for all TLB simulator unit tests.
 void
 unit_test_tlb_simulator(const std::string &testdir)
@@ -1947,6 +2234,10 @@ unit_test_tlb_simulator(const std::string &testdir)
     unit_test_realistic_tlb_and_cache_miss_latencies();
     // Run Operating System Demand Page Fault Penalty and Core Stall Modeling unit test.
     unit_test_page_fault_penalty();
+    // Run Per-VMA STLB Miss and Leaf-PTE Cache-Level Breakdown Tracker unit test.
+    unit_test_vma_mmu_stats();
+    // Run Multi-Programmed Single-Core SMT Resource Sharing & Isolation unit test.
+    unit_test_smt_multiprogrammed();
 }
 
 } // namespace drmemtrace

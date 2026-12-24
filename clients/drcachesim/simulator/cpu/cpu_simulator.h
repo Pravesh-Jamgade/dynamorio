@@ -38,11 +38,11 @@
 #ifndef _DRMEMTRACE_CPU_SIMULATOR_H_ // Guard against multiple inclusions.
 #define _DRMEMTRACE_CPU_SIMULATOR_H_ 1 // Define inclusion guard macro.
 
-// Provide std::unique_ptr for RAII ownership.
+// Provide deque, smart pointers, hash map, vector, and string containers.
+#include <deque>
 #include <memory>
-// Provide dynamic array container.
+#include <unordered_map>
 #include <vector>
-// Provide standard string class.
 #include <string>
 
 // Provide CPU Core pipeline definitions.
@@ -120,6 +120,7 @@ struct cpu_simulator_knobs_t {
         , config_file("")                       // Path to INI configuration file used.
         , commit_id("")                         // Git commit ID / hash of the codebase.
         , fast_timing(false)                    // Default false: full cycle-by-cycle OoO event loop.
+        , smt_quantum(0)                        // Default 0: direct pass-through; >0 enables SMT interleaving.
     {
     }
 
@@ -175,6 +176,7 @@ struct cpu_simulator_knobs_t {
     std::string config_file;                    // Path to INI configuration file used.
     std::string commit_id;                      // Git commit ID / hash of the codebase.
     bool fast_timing;                           // Enable fast analytical queuing timing engine.
+    uint64_t smt_quantum;                       // Instructions per thread per SMT round-robin turn (0 = pass-through).
 };
 
 /**
@@ -287,6 +289,39 @@ public:
     }
 
     /**
+     * @brief Registers a human-readable program/trace label for a PID (used in
+     *        [SMT_PER_PROGRAM_STATS] reporting). Live online runs automatically fall
+     *        back to reading /proc/<pid>/comm when unregistered.
+     */
+    void
+    register_program_name(memref_pid_t pid, const std::string &name);
+
+    /**
+     * @brief Records the effective external SMT quantum (used by run_cpu_sim when
+     *        external trace readers perform round-robin interleaving directly).
+     */
+    void
+    set_reported_smt_quantum(uint64_t q)
+    {
+        reported_smt_quantum_ = q;
+    }
+
+    /**
+     * @brief Flushes any buffered online SMT queues in round-robin order into the cores.
+     */
+    void
+    flush_smt_buffers() const;
+
+    /**
+     * @brief Returns a pointer to the shared per-VMA MMU translation tracker.
+     */
+    vma_mmu_tracker_t *
+    get_vma_mmu_tracker() const
+    {
+        return vma_mmu_tracker_.get();
+    }
+
+    /**
      * @brief Returns the configuration knobs.
      */
     const cpu_simulator_knobs_t &
@@ -305,17 +340,41 @@ public:
     }
 
 private:
+    struct smt_tid_queue_t {
+        smt_tid_queue_t()
+            : instr_count(0)
+        {
+        }
+        std::deque<memref_t> refs;
+        uint64_t instr_count;
+    };
+
+    bool
+    dispatch_memref_direct(const memref_t &memref) const;
+
+    void
+    drain_smt_turn(memref_tid_t tid, uint64_t max_instrs) const;
+
+    std::string
+    resolve_program_name(memref_pid_t pid) const;
+
     cpu_simulator_knobs_t knobs_;                             // Configuration knobs.
     std::unique_ptr<three_level_cache_t> cache_hierarchy_;    // Unified 3-level data cache.
     std::unique_ptr<mmu_address_space_manager_t> address_space_mgr_; // Radix page tables.
+    std::unique_ptr<vma_mmu_tracker_t> vma_mmu_tracker_;             // Per-VMA STLB/leaf-PTE stats.
     std::vector<std::unique_ptr<page_table_walker_t>> walkers_; // Per-core PTWs.
     std::vector<std::unique_ptr<tlb_t>> itlbs_;               // Per-core L1 ITLBs.
     std::vector<std::unique_ptr<tlb_t>> dtlbs_;               // Per-core L1 DTLBs.
     std::vector<std::unique_ptr<tlb_t>> l2_tlbs_;             // Per-core unified L2 TLBs.
     std::vector<std::unique_ptr<cpu_core_t>> cores_;          // Per-core OoO CPU pipelines.
-    uint64_t total_simulated_refs_ = 0;                       // Counter of total simulated memory references.
-    uint64_t total_simulated_instrs_ = 0;                     // Counter of total simulated instructions.
-    uint64_t last_heartbeat_instrs_ = 0;                      // Instruction count when last heartbeat printed.
+    mutable uint64_t total_simulated_refs_ = 0;               // Counter of total simulated memory references.
+    mutable uint64_t total_simulated_instrs_ = 0;             // Counter of total simulated instructions.
+    mutable uint64_t last_heartbeat_instrs_ = 0;              // Instruction count when last heartbeat printed.
+    mutable std::unordered_map<memref_pid_t, std::string> pid_names_; // Human-readable names per PID.
+    mutable std::unordered_map<memref_tid_t, smt_tid_queue_t> smt_queues_; // Per-TID SMT queues.
+    mutable std::vector<memref_tid_t> smt_tid_order_;         // Round-robin TID order for SMT interleaving.
+    mutable size_t smt_rr_idx_ = 0;                           // Round-robin cursor.
+    uint64_t reported_smt_quantum_ = 0;                       // Effective SMT quantum for CSV reporting.
 };
 
 } // namespace drmemtrace

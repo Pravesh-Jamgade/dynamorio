@@ -42,8 +42,14 @@ Usage:
 Config-Driven Build Options:
   -c, --config <path|list|all>  INI config file, comma-separated list, or 'all' (configs/*.ini)
                                 Accepts paths (configs/sector.ini) or bare names (sector)
+  -s, --set <k=v[,k2=v2...]>    Override INI config value(s) via a generated overlay INI in
+                                configs/generated/ (leaves original configs/*.ini untouched).
+                                Accepts 'section.key=val' (e.g. l2_tlb.sector_size=4, l3.size=16MB)
+                                or unambiguous bare keys (e.g. sector_size=4, page_fault_penalty=0,
+                                rob_capacity=512, dram_latency=200, l3_size=16MB). Repeatable.
   --name <sim_name>             Custom distinct simulator name (single config only;
-                                default: sim_<config_stem>, e.g. sim_sector)
+                                default: sim_<config_stem>[_<overrides>])
+  --no-rebuild                  Reuse existing compiled binaries when only changing config/--set
   --no-jobs                     Build named simulator(s) without generating a jobfile
   --no-standalone               Skip building standalone bin/<sim_name> (build drrun tool only)
 
@@ -57,6 +63,10 @@ Job Generation Options (forwarded to scripts/generate_jobs.sh):
   --heartbeat <N>               Override -heartbeat_interval
   --gups-mem <GB>               Override GUPS memory size in GB
   --fast-timing                 Enable -fast_timing in generated jobs
+  --smt-apps "<mix1>,<mix2>"    Live multi-programmed SMT app mixes joined with '+'
+  --smt-traces "<t1+t2>,..."    Offline ChampSim SMT trace mixes joined with '+'
+  --smt-quantum <N>             Instructions per program per SMT turn (default: 4)
+  --max-instrs <N>              Max total instructions for --smt-traces (default: 1000000)
   --extra-dr-args "<args>"      Extra flags appended to drrun commands
 
 Utility Targets:
@@ -76,6 +86,8 @@ Utility Targets:
 
 Examples:
   ./build.sh -c configs/sector.ini                         # Build 'sim_sector' + jobs/jobfile_sim_sector.txt
+  ./build.sh -c configs/sector.ini --set sector_size=4 --set page_fault_penalty=0 --name sector4_pf0
+  ./build.sh -c configs/sector.ini --set l2_tlb.sector_size=2,l3.size=16MB --no-rebuild
   ./build.sh -c base_server --name exp1 --preset 30min     # Build 'exp1' + 30min jobs in jobs/jobfile_exp1.txt
   ./build.sh -c all --preset smoke                         # Build sim_<cfg> for every configs/*.ini + jobs/jobfile.txt
   ./build.sh apps                                          # Compile all x86-64 benchmark apps
@@ -117,6 +129,87 @@ resolve_config_path() {
 # Sanitize simulator name (alphanumeric, underscore, hyphen).
 sanitize_name() {
     echo "$1" | sed -E 's/[^A-Za-z0-9_-]+/_/g; s/^_+//; s/_+$//'
+}
+
+# Map a CLI --set key (either 'section.key' or unambiguous bare key) to 'section key'.
+resolve_ini_override_key() {
+    local raw_key
+    raw_key="$(echo "$1" | tr '[:upper:]' '[:lower:]' | xargs)"
+    if [[ "$raw_key" == *.* ]]; then
+        local sec="${raw_key%%.*}"
+        local key="${raw_key#*.}"
+        echo "${sec} ${key}"
+        return 0
+    fi
+    case "$raw_key" in
+        sector_size|l2_tlb_sector_size|sector)     echo "l2_tlb sector_size" ;;
+        entries|l2_tlb_entries)                    echo "l2_tlb entries" ;;
+        l2_tlb_assoc)                              echo "l2_tlb assoc" ;;
+        page_fault_penalty|pwc_entries|pwc_assoc|page_size) echo "mmu ${raw_key}" ;;
+        dram_latency|line_size)                    echo "memory ${raw_key}" ;;
+        heartbeat_interval|sim_refs|stats_file)    echo "simulation ${raw_key}" ;;
+        num_cores|fetch_width|decode_width|dispatch_width|commit_width|rob_capacity|rob_size|lq_capacity|lq_size|sq_capacity|sq_size|btb_entries|branch_mispredict_penalty|alu_latency|enable_wrong_path|max_speculative_depth|fast_timing)
+                                                   echo "cpu ${raw_key}" ;;
+        l1i_size)          echo "l1i size" ;;
+        l1i_assoc)         echo "l1i assoc" ;;
+        l1i_latency)       echo "l1i latency" ;;
+        l1i_mshr_capacity) echo "l1i mshr_capacity" ;;
+        l1d_size)          echo "l1d size" ;;
+        l1d_assoc)         echo "l1d assoc" ;;
+        l1d_latency)       echo "l1d latency" ;;
+        l1d_mshr_capacity) echo "l1d mshr_capacity" ;;
+        l2_size)           echo "l2 size" ;;
+        l2_assoc)          echo "l2 assoc" ;;
+        l2_latency)        echo "l2 latency" ;;
+        l2_mshr_capacity)  echo "l2 mshr_capacity" ;;
+        l3_size)           echo "l3 size" ;;
+        l3_assoc)          echo "l3 assoc" ;;
+        l3_latency)        echo "l3 latency" ;;
+        l3_mshr_capacity)  echo "l3 mshr_capacity" ;;
+        *)
+            echo "Error: Ambiguous or unknown bare config key '${raw_key}'." >&2
+            echo "Use explicit 'section.key=value' syntax (e.g. --set l2_tlb.sector_size=4, --set l3.size=16MB)." >&2
+            exit 1
+            ;;
+    esac
+}
+
+# Create a non-destructive overlay INI file in configs/generated/<sim_name>.ini that
+# includes the base config and overrides all CLI --set key=value pairs.
+generate_override_ini() {
+    local base_cfg="$1"
+    local sim_name="$2"
+    shift 2
+    local overrides=("$@")
+
+    local gen_dir="configs/generated"
+    mkdir -p "$gen_dir"
+    local out_ini="${gen_dir}/${sim_name}.ini"
+
+    local abs_base
+    abs_base="$(readlink -f "$base_cfg")"
+    local rel_inc
+    rel_inc="$(python3 -c "import os,sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))" "$abs_base" "$(readlink -f "$gen_dir")" 2>/dev/null || echo "$abs_base")"
+
+    {
+        echo "# Auto-generated overlay config by build.sh at $(date +"%Y-%m-%d %H:%M:%S")"
+        echo "# Base config: ${base_cfg}"
+        echo "include = ${rel_inc}"
+        echo ""
+        for ov in "${overrides[@]}"; do
+            local kpart="${ov%%=*}"
+            local vpart="${ov#*=}"
+            local resolved sec key
+            resolved="$(resolve_ini_override_key "$kpart")"
+            sec="${resolved%% *}"
+            key="${resolved#* }"
+            echo "[${sec}]"
+            echo "${key} = $(echo "$vpart" | xargs)"
+            echo ""
+        done
+    } > "$out_ini"
+
+    echo "$out_ini"
 }
 
 build_drrun() {
@@ -474,7 +567,9 @@ CONFIG_SPEC=""
 CUSTOM_NAME=""
 GEN_JOBS=1
 WITH_STANDALONE=1
+NO_REBUILD=0
 OUT_JOBFILE=""
+SET_OVERRIDES=()
 JOB_GEN_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -483,9 +578,28 @@ while [[ $# -gt 0 ]]; do
             CONFIG_SPEC="$2"
             shift 2
             ;;
+        -s|--set)
+            IFS=',' read -ra _OV_PARTS <<< "$2"
+            for _ov in "${_OV_PARTS[@]}"; do
+                _ov="$(echo "$_ov" | xargs)"
+                [[ -n "$_ov" ]] || continue
+                if [[ "$_ov" != *=* ]]; then
+                    echo "Error: Invalid --set override '${_ov}'. Expected 'key=value' or 'section.key=value'." >&2
+                    exit 1
+                fi
+                # Validate key syntax immediately before building.
+                resolve_ini_override_key "${_ov%%=*}" >/dev/null
+                SET_OVERRIDES+=("$_ov")
+            done
+            shift 2
+            ;;
         --name)
             CUSTOM_NAME="$(sanitize_name "$2")"
             shift 2
+            ;;
+        --no-rebuild)
+            NO_REBUILD=1
+            shift
             ;;
         --no-jobs)
             GEN_JOBS=0
@@ -499,7 +613,7 @@ while [[ $# -gt 0 ]]; do
             OUT_JOBFILE="$2"
             shift 2
             ;;
-        -p|--preset|-a|--apps|--results-dir|--sim-refs|--exit-after|--heartbeat|--gups-mem|--extra-dr-args)
+        -p|--preset|-a|--apps|--results-dir|--sim-refs|--exit-after|--heartbeat|--gups-mem|--smt-apps|--smt-traces|--smt-quantum|--max-instrs|--extra-dr-args)
             JOB_GEN_ARGS+=("$1" "$2")
             shift 2
             ;;
@@ -557,29 +671,58 @@ fi
 
 echo "==============================================================================="
 echo " Config-Driven Simulator Build (${#CONFIG_LIST[@]} config(s))"
+if [[ ${#SET_OVERRIDES[@]} -gt 0 ]]; then
+    echo " CLI Config Overrides: ${SET_OVERRIDES[*]}"
+fi
 echo "==============================================================================="
 
-# 1. Compile DynamoRIO runtime & simulator launcher once.
-build_drrun
+# 1. Compile DynamoRIO runtime & simulator launcher once (unless --no-rebuild with existing binaries).
+if [[ $NO_REBUILD -eq 1 && -x "${REPO_ROOT}/build/clients/bin64/drmemtrace_launcher" ]]; then
+    echo "[+] --no-rebuild: reusing existing compiled build/clients/bin64/drmemtrace_launcher"
+else
+    build_drrun
+fi
 
 # 2. Compile standalone trace simulator if enabled.
 if [[ $WITH_STANDALONE -eq 1 ]]; then
-    check_makefile
-    echo "[+] Building standalone trace simulator using ${NPROC} parallel jobs..."
-    make -j"$NPROC" sim
+    if [[ $NO_REBUILD -eq 1 && -x "${REPO_ROOT}/bin/run_cpu_sim" ]]; then
+        echo "[+] --no-rebuild: reusing existing compiled bin/run_cpu_sim"
+    else
+        check_makefile
+        echo "[+] Building standalone trace simulator using ${NPROC} parallel jobs..."
+        make -j"$NPROC" sim
+    fi
 fi
 
-# 3. Create distinct named simulator snapshot(s).
+# 3. Create distinct named simulator snapshot(s) and overlay INI(s) if --set overrides were given.
 SIM_NAMES=()
+EFFECTIVE_CONFIGS=()
 for cfg in "${CONFIG_LIST[@]}"; do
     stem="$(basename "$cfg" .ini)"
     if [[ -n "$CUSTOM_NAME" ]]; then
         sim_name="$CUSTOM_NAME"
+    elif [[ ${#SET_OVERRIDES[@]} -gt 0 ]]; then
+        ov_suffix=""
+        for ov in "${SET_OVERRIDES[@]}"; do
+            kpart="${ov%%=*}"
+            vpart="${ov#*=}"
+            kshort="${kpart##*.}"
+            ov_suffix+="_$(sanitize_name "${kshort}_${vpart}")"
+        done
+        sim_name="sim_$(sanitize_name "$stem")${ov_suffix}"
     else
         sim_name="sim_$(sanitize_name "$stem")"
     fi
-    create_named_simulator "$sim_name" "$cfg" "$WITH_STANDALONE"
+
+    eff_cfg="$cfg"
+    if [[ ${#SET_OVERRIDES[@]} -gt 0 ]]; then
+        eff_cfg="$(generate_override_ini "$cfg" "$sim_name" "${SET_OVERRIDES[@]}")"
+        echo "[+] Generated overlay INI config: ${eff_cfg}"
+    fi
+
+    create_named_simulator "$sim_name" "$eff_cfg" "$WITH_STANDALONE"
     SIM_NAMES+=("$sim_name")
+    EFFECTIVE_CONFIGS+=("$eff_cfg")
 done
 
 # 4. Automatically generate jobs referencing the distinct named simulator(s).
@@ -594,10 +737,10 @@ if [[ $GEN_JOBS -eq 1 ]]; then
         exit 1
     fi
 
-    if [[ ${#CONFIG_LIST[@]} -eq 1 ]]; then
+    if [[ ${#EFFECTIVE_CONFIGS[@]} -eq 1 ]]; then
         target_jobfile="${OUT_JOBFILE:-jobs/jobfile_${SIM_NAMES[0]}.txt}"
         "${REPO_ROOT}/scripts/generate_jobs.sh" \
-            --config "${CONFIG_LIST[0]}" \
+            --config "${EFFECTIVE_CONFIGS[0]}" \
             --tool "${SIM_NAMES[0]}" \
             --out "${target_jobfile}" \
             ${JOB_GEN_ARGS[@]+"${JOB_GEN_ARGS[@]}"}
@@ -606,13 +749,13 @@ if [[ $GEN_JOBS -eq 1 ]]; then
         echo "  ./run_jobs.sh --file ${target_jobfile} -n 4"
     else
         target_jobfile="${OUT_JOBFILE:-jobs/jobfile.txt}"
-        for idx in "${!CONFIG_LIST[@]}"; do
+        for idx in "${!EFFECTIVE_CONFIGS[@]}"; do
             append_flag=()
             if [[ $idx -gt 0 ]]; then
                 append_flag=(--append)
             fi
             "${REPO_ROOT}/scripts/generate_jobs.sh" \
-                --config "${CONFIG_LIST[$idx]}" \
+                --config "${EFFECTIVE_CONFIGS[$idx]}" \
                 --tool "${SIM_NAMES[$idx]}" \
                 --out "${target_jobfile}" \
                 ${append_flag[@]+"${append_flag[@]}"} \

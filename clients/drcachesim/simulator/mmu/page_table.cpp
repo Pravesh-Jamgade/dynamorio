@@ -304,6 +304,10 @@ radix_page_table_t::walk_and_populate(
                     bool has_valid_pfn = false;                                         // Track if sub-entry has a valid PFN.
 
                     // Check whether this entry already has a valid physical mapping.
+                    // Never synthesize unmapped sibling PTEs: if a sibling PTE is not
+                    // present in the radix page table (and not present in external_v2p),
+                    // keep its sector sub-entry INVALID (`valid = false`) so accessing it
+                    // later triggers a sector sub-entry miss and a real PTW / demand fault.
                     if (pte.is_present()) {                                             // Check if PTE was already populated.
                         has_valid_pfn = true;                                           // Already-present PTE has valid PFN.
                     } else if (is_demand_entry) {                                       // Check if this is the demand entry.
@@ -317,8 +321,8 @@ radix_page_table_t::walk_and_populate(
                         } else {                                                        // Sibling was unmapped / invalid in pagemap!
                             has_valid_pfn = false;                                      // Mark sibling sub-entry invalid.
                         }
-                    } else {                                                            // No external pagemap (synthetic mode).
-                        has_valid_pfn = true;                                           // Eagerly synthesize sibling frame.
+                    } else {                                                            // Unmapped sibling PTE with no external pagemap.
+                        has_valid_pfn = false;                                          // Keep sub-entry INVALID in sector block!
                     }
 
                     // If the entry has a valid PFN and is not yet mapped in the page table, allocate its frame.

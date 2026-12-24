@@ -207,6 +207,18 @@ public:
     get_next_memref(memref_t &memref);
 
     /**
+     * @brief Steps up to `max_instructions` full instructions (each instruction fetch
+     *        plus all of its associated loads and stores) into `sim`. Used for
+     *        multi-trace SMT round-robin interleaving.
+     *
+     * @param sim              Reference to the configured CPU simulator.
+     * @param max_instructions Maximum number of instructions to step (must be > 0).
+     * @return Number of instructions actually fed into `sim` (0 on EOF).
+     */
+    uint64_t
+    step_instructions(cpu_simulator_t &sim, uint64_t max_instructions);
+
+    /**
      * @brief Feeds instructions and memory references directly into cpu_simulator_t.
      *
      * @param sim              Reference to the configured CPU simulator.
@@ -234,6 +246,11 @@ public:
     uint64_t memrefs_emitted() const { return memrefs_emitted_; }
     // Return original trace file path.
     const std::string &get_trace_path() const { return trace_path_; }
+    // Return assigned default PID/TID.
+    memref_pid_t get_pid() const { return pid_; }
+    memref_tid_t get_tid() const { return tid_; }
+    // Force assigned (pid_, tid_) even when CloudSuite ASID fields are present (SMT isolation).
+    void set_force_pid_tid(bool force) { force_pid_tid_ = force; }
 
     /**
      * @brief Parses user-supplied format flag/string into champsim_trace_format_t enum.
@@ -277,6 +294,7 @@ private:
     champsim_trace_format_t format_;            // Active format resolved (standard or cloudsuite).
     memref_pid_t pid_;                          // Assigned default process ID.
     memref_tid_t tid_;                          // Assigned default thread ID.
+    bool force_pid_tid_ = false;                // Ignore embedded CloudSuite ASID when true.
     FILE *file_handle_ = nullptr;               // File or pipe handle.
     bool is_pipe_ = false;                      // True if opened via popen().
     bool at_eof_ = false;                       // True if end of file reached.

@@ -227,21 +227,26 @@ execute_job() {
     local cmd="$2"
     local console_log="${OUT_DIR}/console_line$(printf "%02d" "$line_num").log"
     local app_name
-    app_name="$(echo "$cmd" | sed -E 's/.*--[[:space:]]+(\.\/)?apps\///' | awk '{print $1}')"
+    if [[ "$cmd" =~ --?stats_file[[:space:]]+([^[:space:]]+) ]]; then
+        app_name="$(basename "${BASH_REMATCH[1]}" .log | sed -E 's/^stats_//')"
+    else
+        app_name="$(echo "$cmd" | sed -E 's/.*--[[:space:]]+(\.\/)?apps\///' | awk '{print $1}')"
+    fi
 
     local start_time_str
     start_time_str="$(date +"%Y-%m-%d %H:%M:%S")"
     echo "[START] [${start_time_str}] Job #${line_num} (${app_name}) running..."
 
-    # Route -stats_file into OUT_DIR if present.
+    # Route -stats_file or --stats_file into OUT_DIR if present.
     local target_stats_file=""
-    if [[ "$cmd" =~ -stats_file[[:space:]]+([^[:space:]]+) ]]; then
-        local orig_sfile="${BASH_REMATCH[1]}"
+    if [[ "$cmd" =~ (--?stats_file)[[:space:]]+([^[:space:]]+) ]]; then
+        local sflag="${BASH_REMATCH[1]}"
+        local orig_sfile="${BASH_REMATCH[2]}"
         local sfile_base
         sfile_base="$(basename "$orig_sfile")"
         target_stats_file="${OUT_DIR}/${sfile_base}"
         mkdir -p "$(dirname "$target_stats_file")"
-        cmd="$(echo "$cmd" | sed -E "s|-stats_file[[:space:]]+[^[:space:]]+|-stats_file ${target_stats_file}|")"
+        cmd="$(echo "$cmd" | sed -E "s|--?stats_file[[:space:]]+[^[:space:]]+|${sflag} ${target_stats_file}|")"
     fi
 
     # Inject globally unique IPC pipe name after `-t <tool_name> ` (works for drmemtrace and sim_* tools).

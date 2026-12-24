@@ -33,8 +33,9 @@
 // Implementation header.
 #include "cpu/lsq.h"
 
-// Provide formatting manipulators.
+// Provide formatting manipulators and set container.
 #include <iomanip>
+#include <unordered_set>
 
 // Open outer DynamoRIO namespace.
 namespace dynamorio {
@@ -82,6 +83,11 @@ lsq_t::dispatch_load(const dyn_instruction_t &instr)
     // Push into the LQ.
     lq_entries_.push_back(entry);
     ++total_loads_dispatched_;
+    size_t &occ = pid_lq_occupancy_[instr.pid];
+    ++occ;
+    if (occ > pid_lq_peak_[instr.pid]) {
+        pid_lq_peak_[instr.pid] = occ;
+    }
     return true;
 }
 
@@ -104,18 +110,25 @@ lsq_t::dispatch_store(const dyn_instruction_t &instr)
     // Push into the SQ.
     sq_entries_.push_back(entry);
     ++total_stores_dispatched_;
+    size_t &occ = pid_sq_occupancy_[instr.pid];
+    ++occ;
+    if (occ > pid_sq_peak_[instr.pid]) {
+        pid_sq_peak_[instr.pid] = occ;
+    }
+    ++sq_tid_occupancy_[instr.tid];
     return true;
 }
 
 bool
 lsq_t::check_store_forwarding(uint64_t load_seq_id, addr_t load_addr, size_t load_size,
-                              uint64_t &forwarding_store_seq_id)
+                              uint64_t &forwarding_store_seq_id, memref_pid_t load_pid)
 {
     // Search the Store Queue backwards (from youngest store to oldest store)
-    // to find the most recent preceding store in program order.
+    // to find the most recent preceding store in program order within the same PID.
     for (auto it = sq_entries_.rbegin(); it != sq_entries_.rend(); ++it) {
-        // Only inspect stores that precede this load in program order.
-        if (it->instr.seq_id < load_seq_id) {
+        // Only inspect stores that precede this load in program order and share PID.
+        if (it->instr.seq_id < load_seq_id &&
+            (load_pid < 0 || it->instr.pid == load_pid)) {
             // Check for exact address match or enclosed store address range.
             if (it->instr.mem_addr == load_addr && it->instr.mem_size >= load_size) {
                 // Store-to-Load Forwarding hit!
@@ -148,22 +161,58 @@ lsq_t::drain_stores(size_t drain_width,
     // Track count of stores drained to L1D cache in this cycle.
     size_t count = 0;
 
-    // Drain committed stores from the head of the SQ in strict program order.
-    while (count < drain_width && !sq_entries_.empty()) {
-        auto &head = sq_entries_.front();
-        // Stores can only drain to cache once committed by the ROB!
-        if (!head.committed) {
-            break; // Stop draining once an uncommitted store is reached.
+    // Fast single-thread path: drain committed stores from SQ head.
+    if (sq_tid_occupancy_.size() <= 1) {
+        while (count < drain_width && !sq_entries_.empty()) {
+            auto &head = sq_entries_.front();
+            if (!head.committed) {
+                break;
+            }
+            memref_pid_t pid = head.instr.pid;
+            memref_tid_t tid = head.instr.tid;
+            drained_stores_out.push_back(head.instr);
+            sq_entries_.pop_front();
+            if (pid_sq_occupancy_[pid] > 0) {
+                --pid_sq_occupancy_[pid];
+            }
+            auto tit = sq_tid_occupancy_.find(tid);
+            if (tit != sq_tid_occupancy_.end()) {
+                if (--tit->second == 0) {
+                    sq_tid_occupancy_.erase(tit);
+                }
+            }
+            ++count;
         }
-
-        // Add to output drained list.
-        drained_stores_out.push_back(head.instr);
-        // Pop from head of the SQ.
-        sq_entries_.pop_front();
-        ++count;
+        return count;
     }
 
-    // Return number of stores drained.
+    // SMT path: drain committed stores in per-thread program order.
+    std::unordered_set<memref_tid_t> blocked_tids;
+    for (auto it = sq_entries_.begin(); it != sq_entries_.end() && count < drain_width;) {
+        memref_tid_t tid = it->instr.tid;
+        if (blocked_tids.find(tid) != blocked_tids.end()) {
+            ++it;
+            continue;
+        }
+        if (!it->committed) {
+            blocked_tids.insert(tid);
+            ++it;
+            continue;
+        }
+        memref_pid_t pid = it->instr.pid;
+        drained_stores_out.push_back(it->instr);
+        it = sq_entries_.erase(it);
+        if (pid_sq_occupancy_[pid] > 0) {
+            --pid_sq_occupancy_[pid];
+        }
+        auto tit = sq_tid_occupancy_.find(tid);
+        if (tit != sq_tid_occupancy_.end()) {
+            if (--tit->second == 0) {
+                sq_tid_occupancy_.erase(tit);
+            }
+        }
+        ++count;
+    }
     return count;
 }
 
@@ -172,12 +221,20 @@ lsq_t::commit_load(uint64_t load_seq_id)
 {
     // Remove the retiring load from the head of the LQ if matched.
     if (!lq_entries_.empty() && lq_entries_.front().instr.seq_id == load_seq_id) {
+        memref_pid_t pid = lq_entries_.front().instr.pid;
         lq_entries_.pop_front();
+        if (pid_lq_occupancy_[pid] > 0) {
+            --pid_lq_occupancy_[pid];
+        }
     } else {
         // Search and remove if out-of-order retirement within queue.
         for (auto it = lq_entries_.begin(); it != lq_entries_.end(); ++it) {
             if (it->instr.seq_id == load_seq_id) {
+                memref_pid_t pid = it->instr.pid;
                 lq_entries_.erase(it);
+                if (pid_lq_occupancy_[pid] > 0) {
+                    --pid_lq_occupancy_[pid];
+                }
                 break;
             }
         }
@@ -185,17 +242,78 @@ lsq_t::commit_load(uint64_t load_seq_id)
 }
 
 void
-lsq_t::squash_after(uint64_t squashed_seq_id)
+lsq_t::squash_after(uint64_t squashed_seq_id, memref_tid_t tid)
 {
-    // Flush speculative loads younger than squashed_seq_id from the back.
-    while (!lq_entries_.empty() && lq_entries_.back().instr.seq_id > squashed_seq_id) {
-        lq_entries_.pop_back();
+    if (tid < 0) {
+        // Legacy single-thread path.
+        while (!lq_entries_.empty() && lq_entries_.back().instr.seq_id > squashed_seq_id) {
+            memref_pid_t pid = lq_entries_.back().instr.pid;
+            lq_entries_.pop_back();
+            if (pid_lq_occupancy_[pid] > 0) {
+                --pid_lq_occupancy_[pid];
+            }
+        }
+        while (!sq_entries_.empty() && sq_entries_.back().instr.seq_id > squashed_seq_id &&
+               !sq_entries_.back().committed) {
+            memref_pid_t pid = sq_entries_.back().instr.pid;
+            memref_tid_t etid = sq_entries_.back().instr.tid;
+            sq_entries_.pop_back();
+            if (pid_sq_occupancy_[pid] > 0) {
+                --pid_sq_occupancy_[pid];
+            }
+            auto tit = sq_tid_occupancy_.find(etid);
+            if (tit != sq_tid_occupancy_.end()) {
+                if (--tit->second == 0) {
+                    sq_tid_occupancy_.erase(tit);
+                }
+            }
+        }
+        return;
     }
-    // Flush uncommitted speculative stores younger than squashed_seq_id from the back.
-    while (!sq_entries_.empty() && sq_entries_.back().instr.seq_id > squashed_seq_id &&
-           !sq_entries_.back().committed) {
-        sq_entries_.pop_back();
+
+    // SMT TID-scoped squash.
+    for (auto it = lq_entries_.begin(); it != lq_entries_.end();) {
+        if (it->instr.seq_id > squashed_seq_id && it->instr.tid == tid) {
+            memref_pid_t pid = it->instr.pid;
+            it = lq_entries_.erase(it);
+            if (pid_lq_occupancy_[pid] > 0) {
+                --pid_lq_occupancy_[pid];
+            }
+        } else {
+            ++it;
+        }
     }
+    for (auto it = sq_entries_.begin(); it != sq_entries_.end();) {
+        if (it->instr.seq_id > squashed_seq_id && it->instr.tid == tid && !it->committed) {
+            memref_pid_t pid = it->instr.pid;
+            it = sq_entries_.erase(it);
+            if (pid_sq_occupancy_[pid] > 0) {
+                --pid_sq_occupancy_[pid];
+            }
+            auto tit = sq_tid_occupancy_.find(tid);
+            if (tit != sq_tid_occupancy_.end()) {
+                if (--tit->second == 0) {
+                    sq_tid_occupancy_.erase(tit);
+                }
+            }
+        } else {
+            ++it;
+        }
+    }
+}
+
+size_t
+lsq_t::get_pid_lq_peak_occupancy(memref_pid_t pid) const
+{
+    auto it = pid_lq_peak_.find(pid);
+    return (it != pid_lq_peak_.end()) ? it->second : 0;
+}
+
+size_t
+lsq_t::get_pid_sq_peak_occupancy(memref_pid_t pid) const
+{
+    auto it = pid_sq_peak_.find(pid);
+    return (it != pid_sq_peak_.end()) ? it->second : 0;
 }
 
 void
@@ -221,6 +339,11 @@ lsq_t::reset()
     // Clear all entries and reset counters.
     lq_entries_.clear();
     sq_entries_.clear();
+    pid_lq_occupancy_.clear();
+    pid_lq_peak_.clear();
+    pid_sq_occupancy_.clear();
+    pid_sq_peak_.clear();
+    sq_tid_occupancy_.clear();
     total_loads_dispatched_ = 0;
     total_stores_dispatched_ = 0;
     store_forwardings_ = 0;

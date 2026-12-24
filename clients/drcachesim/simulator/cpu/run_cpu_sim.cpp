@@ -42,8 +42,9 @@
 #include <stdint.h>
 // Include C standard library for exit and memory allocation.
 #include <stdlib.h>
-// Include algorithm header for string transformation.
+// Include algorithm and memory headers.
 #include <algorithm>
+#include <memory>
 
 // Include CPU simulator knobs and tool class.
 #include "cpu/cpu_simulator.h"
@@ -74,13 +75,17 @@ print_usage(const char *prog_name)
     // Print trace options section.
     std::cout << "Trace Options:\n";
     // Print trace option explanation.
-    std::cout << "  --trace <path>           Path to ChampSim binary trace (.trace, .gz, .xz)\n";
+    std::cout << "  --trace <path>           Path to ChampSim binary trace (.trace, .gz, .xz); repeat for SMT\n";
+    std::cout << "  --traces <p1,p2,...>     Comma-separated list of ChampSim traces for SMT multi-programmed runs\n";
+    std::cout << "  --smt_quantum <N>        Instructions fetched per trace per round-robin SMT turn (default: 4 for multi-trace)\n";
+    std::cout << "  --smt_stop <all|any>     Stop SMT run when 'all' traces finish or 'any' trace hits EOF (default: all)\n";
     // Print format flag option explanation.
     std::cout << "  --format <fmt>           Trace format: 'default', 'standard', 'cloudsuite', or 'auto' (default: auto)\n";
     // Print cloudsuite shortcut flag explanation.
     std::cout << "  --is_cloudsuite          Force CloudSuite 96-byte format (4 stores, 4 loads, ASID)\n";
     // Print max instruction limit explanation.
-    std::cout << "  --max_instrs <N>         Maximum instructions to simulate (default: 1000000; 0 = entire trace)\n";
+    std::cout << "  --max_instrs <N>         Maximum total instructions to simulate (default: 1000000; 0 = entire trace)\n";
+    std::cout << "  --stats_file <path>      Destination CSV statistics log file (default: stats.log)\n";
     // Print progress interval explanation.
     std::cout << "  --print_interval <N>     Progress heartbeat interval in instructions (default: 100000)\n\n";
     // Print CPU pipeline knobs section.
@@ -131,16 +136,25 @@ print_usage(const char *prog_name)
     std::cout << "  " << prog_name << " --trace /media/pravesh/Storage/ALL_TRACES/bc-0.trace.gz --max_instrs 500000\n";
     // Print CloudSuite trace run example with explicit format flag.
     std::cout << "  " << prog_name << " --trace /media/pravesh/Storage/ALL_TRACES/nutch_phase0_core1.trace.xz --format cloudsuite\n";
+    // Print single-core SMT multi-programmed example.
+    std::cout << "  " << prog_name << " --config configs/sector.ini --trace bc-0.trace.gz --trace bfs-10.trace.gz --smt_quantum 4 --max_instrs 1000000\n";
     // Print trailing separator.
     std::cout << "=======================================================================\n\n";
+}
+
+static std::string
+basename_of(const std::string &path)
+{
+    size_t pos = path.find_last_of("/\\");
+    return (pos == std::string::npos) ? path : path.substr(pos + 1);
 }
 
 // Program entry point.
 int
 main(int argc, char **argv)
 {
-    // Define trace path string.
-    std::string trace_path = "";
+    // List of input trace paths (1 = single-program; >=2 = multi-programmed SMT).
+    std::vector<std::string> trace_paths;
     // Define format string (default: auto).
     std::string format_str = "auto";
     // Define boolean flag for is_cloudsuite shortcut.
@@ -149,6 +163,10 @@ main(int argc, char **argv)
     uint64_t max_instrs = 1000000;
     // Define progress heartbeat interval.
     uint64_t print_interval = 100000;
+    // Instructions fetched per trace per round-robin SMT turn.
+    uint64_t smt_quantum = 4;
+    // Stop policy for multi-trace SMT ('all' or 'any').
+    std::string smt_stop = "all";
 
     // Instantiate default CPU simulator configuration knobs.
     cpu_simulator_knobs_t knobs;
@@ -181,10 +199,31 @@ main(int argc, char **argv)
             // Apply parsed configuration parameters to simulator knobs.
             ini_parser.apply_to_knobs(knobs);
         }
-        // Check for trace file path option.
+        // Check for trace file path option (repeatable for multi-programmed SMT).
         else if (arg == "--trace" && i + 1 < argc) {
-            // Store trace file path.
-            trace_path = argv[++i];
+            trace_paths.push_back(argv[++i]);
+        }
+        // Check for comma-separated trace list option.
+        else if (arg == "--traces" && i + 1 < argc) {
+            std::string list = argv[++i];
+            std::stringstream ss(list);
+            std::string item;
+            while (std::getline(ss, item, ',')) {
+                if (!item.empty()) {
+                    trace_paths.push_back(item);
+                }
+            }
+        }
+        // Check for SMT interleaving quantum option.
+        else if ((arg == "--smt_quantum" || arg == "--smt-quantum") && i + 1 < argc) {
+            smt_quantum = std::strtoull(argv[++i], nullptr, 0);
+            if (smt_quantum == 0) {
+                smt_quantum = 1;
+            }
+        }
+        // Check for SMT stop policy option.
+        else if ((arg == "--smt_stop" || arg == "--smt-stop") && i + 1 < argc) {
+            smt_stop = argv[++i];
         }
         // Check for explicit format string option.
         else if (arg == "--format" && i + 1 < argc) {
@@ -327,9 +366,8 @@ main(int argc, char **argv)
             knobs.page_fault_penalty = std::strtoull(argv[++i], nullptr, 0);
         }
         // Positional argument without prefix treated as trace path.
-        else if (arg[0] != '-' && trace_path.empty()) {
-            // Assign positional argument to trace path.
-            trace_path = arg;
+        else if (arg[0] != '-') {
+            trace_paths.push_back(arg);
         }
         // Unrecognized argument.
         else {
@@ -342,8 +380,8 @@ main(int argc, char **argv)
         }
     }
 
-    // Validate that a trace path was provided.
-    if (trace_path.empty()) {
+    // Validate that at least one trace path was provided.
+    if (trace_paths.empty()) {
         // Print error message regarding missing trace argument.
         std::cerr << "Error: No trace path specified! Please provide --trace <path>.\n";
         // Print usage help.
@@ -356,61 +394,143 @@ main(int argc, char **argv)
     champsim_trace_format_t format =
         champsim_trace_reader_t::parse_format_string(format_str, is_cloudsuite);
 
-    // Instantiate ChampSim trace reader with configured path and format.
-    champsim_trace_reader_t reader(trace_path, format);
+    const bool is_smt_multi = (trace_paths.size() > 1);
+    if (is_smt_multi) {
+        knobs.smt_quantum = smt_quantum;
+    }
 
-    // Open trace file or streaming decompression pipeline.
-    if (!reader.open()) {
-        // Report file opening failure.
-        std::cerr << "Error: Failed to open trace file: " << trace_path << std::endl;
-        // Return failure code.
-        return 1;
+    // Open one ChampSim trace reader per input trace with distinct PID/TID.
+    std::vector<std::unique_ptr<champsim_trace_reader_t>> readers;
+    readers.reserve(trace_paths.size());
+    for (size_t idx = 0; idx < trace_paths.size(); ++idx) {
+        memref_pid_t pid = static_cast<memref_pid_t>(1000 + idx + (is_smt_multi ? 1 : 0));
+        memref_tid_t tid = static_cast<memref_tid_t>(1000 + idx + (is_smt_multi ? 1 : 0));
+        std::unique_ptr<champsim_trace_reader_t> r(
+            new champsim_trace_reader_t(trace_paths[idx], format, pid, tid));
+        if (is_smt_multi) {
+            r->set_force_pid_tid(true);
+        }
+        if (!r->open()) {
+            std::cerr << "Error: Failed to open trace file: " << trace_paths[idx] << std::endl;
+            return 1;
+        }
+        readers.push_back(std::move(r));
     }
 
     // Instantiate complete Out-of-Order CPU Core & 3-Level Cache Simulator.
+    // Note: in multi-trace offline mode, run_cpu_sim performs round-robin stepping directly,
+    // so keep internal cpu_simulator_t queue in direct pass-through mode (`smt_quantum_save`).
+    uint64_t reported_smt_quantum = is_smt_multi ? smt_quantum : 0;
+    knobs.smt_quantum = 0; // Readers already interleave at exact `smt_quantum` instructions.
     cpu_simulator_t sim(knobs);
+    if (is_smt_multi) {
+        sim.set_reported_smt_quantum(reported_smt_quantum);
+    }
+    // Offline ChampSim traces carry synthetic PIDs and have no live /proc/<pid>/maps;
+    // disable host procfs probing so addresses deterministically use 1 GB synthetic segments.
+    if (sim.get_vma_mmu_tracker() != nullptr) {
+        sim.get_vma_mmu_tracker()->set_allow_proc_maps(false);
+    }
+    for (size_t idx = 0; idx < readers.size(); ++idx) {
+        sim.register_program_name(readers[idx]->get_pid(), basename_of(trace_paths[idx]));
+    }
 
     // Print simulation banner.
     std::cout << "\n=======================================================================\n";
-    // Print banner header.
-    std::cout << "  LAUNCHING OUT-OF-ORDER CPU & 3-LEVEL CACHE SIMULATION\n";
-    // Print trace path.
-    std::cout << "  Trace:        " << trace_path << "\n";
-    // Print resolved trace format.
-    std::cout << "  Format:       "
-              << (reader.get_format() == champsim_trace_format_t::FORMAT_CLOUDSUITE
-                      ? "CloudSuite (96-byte records)"
-                      : "Default / Standard ChampSim (64-byte records)")
-              << "\n";
-    // Print cores simulated.
+    if (is_smt_multi) {
+        std::cout << "  LAUNCHING MULTI-PROGRAMMED SMT O3 CPU & 3-LEVEL CACHE SIMULATION\n";
+        std::cout << "  Programs:     " << readers.size() << " concurrent traces on "
+                  << knobs.num_cores << " core(s) (SMT quantum=" << reported_smt_quantum
+                  << " instrs, stop=" << smt_stop << ")\n";
+        for (size_t idx = 0; idx < readers.size(); ++idx) {
+            std::cout << "    [PID " << readers[idx]->get_pid() << "] "
+                      << trace_paths[idx] << " ("
+                      << (readers[idx]->get_format() == champsim_trace_format_t::FORMAT_CLOUDSUITE
+                              ? "CloudSuite 96B"
+                              : "Standard 64B")
+                      << ")\n";
+        }
+    } else {
+        std::cout << "  LAUNCHING OUT-OF-ORDER CPU & 3-LEVEL CACHE SIMULATION\n";
+        std::cout << "  Trace:        " << trace_paths[0] << "\n";
+        std::cout << "  Format:       "
+                  << (readers[0]->get_format() == champsim_trace_format_t::FORMAT_CLOUDSUITE
+                          ? "CloudSuite (96-byte records)"
+                          : "Default / Standard ChampSim (64-byte records)")
+                  << "\n";
+    }
     std::cout << "  Cores:        " << knobs.num_cores << "\n";
-    // Print ROB size.
     std::cout << "  ROB:          " << knobs.rob_capacity << " entries\n";
-    // Print LSQ size.
     std::cout << "  LSQ:          LQ=" << knobs.lq_capacity << ", SQ=" << knobs.sq_capacity << " entries\n";
-    // Print Wrong-Path status.
     std::cout << "  Wrong-Path:   " << (knobs.enable_wrong_path ? "ENABLED" : "DISABLED") << "\n";
-    // Print Cache sizes.
     std::cout << "  Hierarchy:    L1I=" << (knobs.l1i_size / 1024) << "KB, L1D=" << (knobs.l1d_size / 1024)
               << "KB, L2=" << (knobs.l2_size / 1024) << "KB, L3=" << (knobs.l3_size / (1024 * 1024)) << "MB\n";
-    // Print MSHR capacities.
     std::cout << "  MSHRs:        L1I=" << knobs.l1i_mshr_capacity << ", L1D=" << knobs.l1d_mshr_capacity
               << ", L2=" << knobs.l2_mshr_capacity << ", L3=" << knobs.l3_mshr_capacity << "\n";
-    // Print max instructions.
-    std::cout << "  Target:       " << (max_instrs == 0 ? "Entire trace" : std::to_string(max_instrs) + " instructions") << "\n";
-    // Print banner divider.
+    std::cout << "  Target:       " << (max_instrs == 0 ? "Entire trace(s)" : std::to_string(max_instrs) + " instructions") << "\n";
     std::cout << "=======================================================================\n\n";
 
-    // Run simulation loop through trace reader.
-    uint64_t simulated = reader.run_simulation(sim, max_instrs, print_interval);
+    uint64_t simulated = 0;
+    if (!is_smt_multi) {
+        simulated = readers[0]->run_simulation(sim, max_instrs, print_interval);
+    } else {
+        std::vector<bool> active(readers.size(), true);
+        size_t active_count = readers.size();
+        uint64_t last_hb = 0;
+        bool stop_on_any = (smt_stop == "any");
 
-    // Close trace reader stream.
-    reader.close();
+        while (active_count > 0 && (max_instrs == 0 || simulated < max_instrs)) {
+            bool any_eof = false;
+            for (size_t idx = 0; idx < readers.size(); ++idx) {
+                if (!active[idx]) {
+                    continue;
+                }
+                uint64_t budget = smt_quantum;
+                if (max_instrs > 0 && simulated + budget > max_instrs) {
+                    budget = max_instrs - simulated;
+                }
+                if (budget == 0) {
+                    break;
+                }
+                uint64_t stepped = readers[idx]->step_instructions(sim, budget);
+                simulated += stepped;
+                if (stepped < budget || readers[idx]->is_eof()) {
+                    active[idx] = false;
+                    --active_count;
+                    any_eof = true;
+                    if (stop_on_any) {
+                        break;
+                    }
+                }
+                if (print_interval > 0 && simulated - last_hb >= print_interval) {
+                    std::cout << "  ... SMT simulated " << simulated << " total instructions ("
+                              << active_count << "/" << readers.size() << " traces active)\n";
+                    last_hb = simulated;
+                }
+                if (max_instrs > 0 && simulated >= max_instrs) {
+                    break;
+                }
+            }
+            if (stop_on_any && any_eof) {
+                break;
+            }
+        }
+        for (unsigned int c = 0; c < sim.get_knobs().num_cores; ++c) {
+            cpu_core_t *core = sim.get_core(c);
+            if (core != nullptr) {
+                core->flush_and_drain_pipeline();
+            }
+        }
+    }
+
+    for (size_t idx = 0; idx < readers.size(); ++idx) {
+        readers[idx]->close();
+    }
 
     // Print final completed status.
     std::cout << "\nSimulation finished! Total instructions processed: " << simulated << "\n\n";
 
-    // Output all detailed pipeline, branch predictor, ROB, LSQ, cache, and MMU metrics.
+    // Output all detailed pipeline, branch predictor, ROB, LSQ, cache, MMU, and SMT metrics.
     sim.print_results();
 
     // Return success status code.

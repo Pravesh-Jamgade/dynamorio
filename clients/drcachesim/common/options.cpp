@@ -584,6 +584,12 @@ droption_t<bool> op_fast_timing(
     "Enables the fast non-blocking interval queuing performance engine for out-of-order CPU simulation "
     "to provide ~20x-50x faster simulation while analytically calculating Head-of-Line (HoL) blocking and MSHR stalls.");
 
+droption_t<uint64_t> op_smt_quantum(
+    DROPTION_SCOPE_FRONTEND, "smt_quantum", 0ULL,
+    "Instructions per thread per SMT round-robin interleaving turn (0 disables)",
+    "When >0 (e.g. 4), interleaves instructions round-robin across concurrent threads/processes "
+    "sharing a single core so they simultaneously contend for ROB, LSQ, caches, MSHRs, and TLBs.");
+
 droption_t<uint64_t> op_heartbeat_interval(
     DROPTION_SCOPE_FRONTEND, "heartbeat_interval", 10000000ULL, // Default 10M instructions.
     "Instruction interval between progress heartbeats",         // Short description.

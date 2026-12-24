@@ -47,7 +47,8 @@ cpu_core_t::cpu_core_t(const cpu_core_knobs_t &knobs,
                        tlb_t *itlb,
                        tlb_t *dtlb,
                        tlb_t *l2_tlb,
-                       page_table_walker_t *ptw)
+                       page_table_walker_t *ptw,
+                       vma_mmu_tracker_t *vma_mmu_tracker)
     // Store configuration knobs.
     : knobs_(knobs)
     // Connect external 3-level cache hierarchy.
@@ -57,6 +58,7 @@ cpu_core_t::cpu_core_t(const cpu_core_knobs_t &knobs,
     , dtlb_(dtlb)
     , l2_tlb_(l2_tlb)
     , ptw_(ptw)
+    , vma_mmu_tracker_(vma_mmu_tracker)
     // Initialize Branch Target Buffer & Predictor with configured entries.
     , branch_predictor_(knobs.btb_entries)
     // Initialize Reorder Buffer with configured capacity.
@@ -78,6 +80,118 @@ cpu_core_t::cpu_core_t(const cpu_core_knobs_t &knobs,
     ae_params.mshr_capacity = 16; // Modern L1D MSHR capacity for queuing contention.
     ae_params.branch_penalty = knobs_.branch_mispredict_penalty;
     analytical_engine_ = analytical_engine_t(ae_params);
+}
+
+register_scoreboard_t &
+cpu_core_t::get_scoreboard_for_tid(memref_tid_t tid)
+{
+    if (!has_primary_tid_) {
+        has_primary_tid_ = true;
+        primary_tid_ = tid;
+        return scoreboard_;
+    }
+    if (tid == primary_tid_) {
+        return scoreboard_;
+    }
+    auto it = smt_scoreboards_.find(tid);
+    if (it == smt_scoreboards_.end()) {
+        auto ins = smt_scoreboards_.emplace(tid, register_scoreboard_t());
+        return ins.first->second;
+    }
+    return it->second;
+}
+
+smt_pid_stats_t &
+cpu_core_t::get_or_create_pid_stats(memref_pid_t pid)
+{
+    smt_pid_stats_t &st = pid_stats_[pid];
+    st.pid = pid;
+    return st;
+}
+
+void
+cpu_core_t::record_pid_tlb_outcome(memref_pid_t pid, bool is_instr,
+                                   const tlb_access_result_t &t_res)
+{
+    smt_pid_stats_t &ps = get_or_create_pid_stats(pid);
+    if (is_instr) {
+        if (t_res.hit_l1) {
+            ++ps.itlb_hits;
+        } else {
+            ++ps.itlb_misses;
+            if (t_res.hit_l2) {
+                ++ps.l2tlb_hits;
+            } else {
+                ++ps.l2tlb_misses;
+                if (t_res.ptw_walk) {
+                    ps.ptw_walks += (t_res.num_ptw_walks > 0) ? t_res.num_ptw_walks : 1;
+                }
+            }
+        }
+    } else {
+        if (t_res.hit_l1) {
+            ++ps.dtlb_hits;
+        } else {
+            ++ps.dtlb_misses;
+            if (t_res.hit_l2) {
+                ++ps.l2tlb_hits;
+            } else {
+                ++ps.l2tlb_misses;
+                if (t_res.ptw_walk) {
+                    ps.ptw_walks += (t_res.num_ptw_walks > 0) ? t_res.num_ptw_walks : 1;
+                }
+            }
+        }
+    }
+}
+
+void
+cpu_core_t::record_pid_cache_outcome(memref_pid_t pid, bool is_instr,
+                                     const cache_access_result_t &c_res,
+                                     int64_t l1i_mshr_delta, int64_t l1d_mshr_delta,
+                                     int64_t l2_mshr_delta, int64_t l3_mshr_delta)
+{
+    smt_pid_stats_t &ps = get_or_create_pid_stats(pid);
+    ps.l1i_mshr_allocs += l1i_mshr_delta;
+    ps.l1d_mshr_allocs += l1d_mshr_delta;
+    ps.l2_mshr_allocs += l2_mshr_delta;
+    ps.l3_mshr_allocs += l3_mshr_delta;
+
+    if (is_instr) {
+        if (c_res.level == cache_hit_level_t::HIT_L1I) {
+            ++ps.l1i_hits;
+        } else {
+            ++ps.l1i_misses;
+            if (c_res.level == cache_hit_level_t::HIT_L2) {
+                ++ps.l2_hits;
+            } else {
+                ++ps.l2_misses;
+                if (c_res.level == cache_hit_level_t::HIT_L3) {
+                    ++ps.llc_hits;
+                } else {
+                    ++ps.llc_misses;
+                    ++ps.dram_accesses;
+                }
+            }
+        }
+    } else {
+        if (c_res.level == cache_hit_level_t::HIT_L1D) {
+            ++ps.l1d_hits;
+        } else {
+            ++ps.l1d_misses;
+            if (c_res.level == cache_hit_level_t::HIT_L2) {
+                ++ps.l2_hits;
+            } else {
+                ++ps.l2_misses;
+                if (c_res.level == cache_hit_level_t::HIT_L3) {
+                    ++ps.llc_hits;
+                } else {
+                    ++ps.llc_misses;
+                    ++ps.dram_accesses;
+                }
+            }
+        }
+    }
 }
 
 bool
@@ -105,10 +219,13 @@ cpu_core_t::process_memref(const memref_t &memref)
         instr.dest_reg = static_cast<int>((instr.pc >> 3) % 32);
         instr.src_regs.push_back(static_cast<int>((instr.pc >> 4) % 32));
         ++total_instructions_fetched_;
+        ++get_or_create_pid_stats(instr.pid).instructions_fetched;
 
         // Route instruction fetch through L1 Instruction TLB if connected.
+        tlb_access_result_t itlb_res;
         if (itlb_ != nullptr) {
-            tlb_access_result_t itlb_res = itlb_->request_with_latency(memref);
+            itlb_res = itlb_->request_with_latency(memref);
+            record_pid_tlb_outcome(instr.pid, /*is_instr=*/true, itlb_res);
             if (!itlb_res.hit_l1) {
                 // If ITLB misses, Front-End stalls fetching until translation completes!
                 uint64_t itlb_miss_penalty = (itlb_res.latency_cycles > 1) ? (itlb_res.latency_cycles - 1) : 0;
@@ -125,10 +242,33 @@ cpu_core_t::process_memref(const memref_t &memref)
             }
         }
 
-        // Route instruction fetch through L1 Instruction Cache if connected.
+        // Route instruction fetch through L1 Instruction Cache using physical address tag
+        // (eliminating false cross-process VA aliasing in SMT multi-programmed workloads).
         if (cache_hierarchy_ != nullptr) {
+            memref_t icache_ref = memref;
+            if (itlb_res.has_paddr) {
+                icache_ref.instr.addr = itlb_res.paddr;
+            }
+            int64_t l1i_m_before = (cache_hierarchy_->get_l1i_mshr(knobs_.core_id) != nullptr)
+                ? cache_hierarchy_->get_l1i_mshr(knobs_.core_id)->get_stats().total_allocations : 0;
+            int64_t l2_m_before = (cache_hierarchy_->get_l2_mshr(knobs_.core_id) != nullptr)
+                ? cache_hierarchy_->get_l2_mshr(knobs_.core_id)->get_stats().total_allocations : 0;
+            int64_t l3_m_before = (cache_hierarchy_->get_l3_mshr() != nullptr)
+                ? cache_hierarchy_->get_l3_mshr()->get_stats().total_allocations : 0;
+
             cache_access_result_t icache_res =
-                cache_hierarchy_->request_instruction(knobs_.core_id, memref);
+                cache_hierarchy_->request_instruction(knobs_.core_id, icache_ref);
+
+            int64_t l1i_m_after = (cache_hierarchy_->get_l1i_mshr(knobs_.core_id) != nullptr)
+                ? cache_hierarchy_->get_l1i_mshr(knobs_.core_id)->get_stats().total_allocations : 0;
+            int64_t l2_m_after = (cache_hierarchy_->get_l2_mshr(knobs_.core_id) != nullptr)
+                ? cache_hierarchy_->get_l2_mshr(knobs_.core_id)->get_stats().total_allocations : 0;
+            int64_t l3_m_after = (cache_hierarchy_->get_l3_mshr() != nullptr)
+                ? cache_hierarchy_->get_l3_mshr()->get_stats().total_allocations : 0;
+            record_pid_cache_outcome(instr.pid, /*is_instr=*/true, icache_res,
+                                     l1i_m_after - l1i_m_before, 0,
+                                     l2_m_after - l2_m_before, l3_m_after - l3_m_before);
+
             if (icache_res.level != cache_hit_level_t::HIT_L1I) {
                 // Front-End stalls fetching missing instruction cache line from L2/L3/DRAM!
                 if (knobs_.fast_timing) {
@@ -141,17 +281,22 @@ cpu_core_t::process_memref(const memref_t &memref)
             }
         }
 
-        // Branch detection heuristic: if PC jumps by more than 16 bytes or backwards,
-        // treat as a branch instruction.
-        if (last_pc_ != 0 && (instr.pc > last_pc_ + 16 || instr.pc < last_pc_)) {
+        // Branch detection heuristic (per-TID so SMT interleaving never triggers bogus branches):
+        addr_t prev_pc = 0;
+        auto pc_it = last_pc_by_tid_.find(instr.tid);
+        if (pc_it != last_pc_by_tid_.end()) {
+            prev_pc = pc_it->second;
+        }
+        if (prev_pc != 0 && (instr.pc > prev_pc + 16 || instr.pc < prev_pc)) {
             instr.op_type = cpu_op_type_t::OP_BRANCH_COND;
-            // Update the branch predictor with the observed target jump.
+            // Update the shared branch predictor with this thread's observed target jump.
             branch_prediction_t pred = branch_predictor_.update(
-                last_pc_, cpu_op_type_t::OP_BRANCH_COND, /*actual_taken=*/true,
+                prev_pc, cpu_op_type_t::OP_BRANCH_COND, /*actual_taken=*/true,
                 /*actual_target=*/instr.pc);
 
             // If the branch predictor or BTB mispredicted:
             if (pred.is_mispredicted()) {
+                ++get_or_create_pid_stats(instr.pid).branch_mispredicts;
                 // Incur pipeline squash penalty.
                 if (knobs_.fast_timing) {
                     analytical_engine_.record_branch_mispredict();
@@ -162,36 +307,30 @@ cpu_core_t::process_memref(const memref_t &memref)
                     branch_squash_cycles_ += knobs_.branch_mispredict_penalty;
 
                     // 1. Speculative Wrong-Path Execution!
-                    // Fetch and execute instructions along the mispredicted path before the branch resolves!
                     if (wrong_path_engine_.is_enabled()) {
                         std::vector<dyn_instruction_t> wrong_path =
                             wrong_path_engine_.generate_wrong_path_stream(
-                                instr.seq_id, last_pc_, pred, knobs_.fetch_width,
+                                instr.seq_id, prev_pc, pred, knobs_.fetch_width,
                                 knobs_.branch_mispredict_penalty, instr.pid, instr.tid,
                                 next_seq_id_);
 
-                        // Dispatch and execute wrong-path instructions through the pipeline!
+                        register_scoreboard_t &tid_sb = get_scoreboard_for_tid(instr.tid);
                         for (auto &wp_instr : wrong_path) {
-                            // Speculative instruction fetch accesses L1I cache and ITLB!
                             wrong_path_engine_.simulate_speculative_fetch(
                                 knobs_.core_id, wp_instr, cache_hierarchy_, itlb_);
 
-                            // Allocate space in the ROB and LSQ.
                             if (rob_.can_dispatch()) {
                                 rob_.dispatch(wp_instr);
-                                scoreboard_.allocate_destination(wp_instr);
+                                tid_sb.allocate_destination(wp_instr);
 
                                 if (wp_instr.op_type == cpu_op_type_t::OP_LOAD) {
                                     if (lsq_.can_dispatch_load()) {
                                         lsq_.dispatch_load(wp_instr);
-                                        // Speculatively access the TLB and 3-level data cache!
-                                        // This realistically pulls speculative lines into L1D/L2/L3!
                                         wrong_path_engine_.simulate_speculative_load(
                                             knobs_.core_id, wp_instr, cache_hierarchy_, dtlb_);
                                     }
                                 } else if (wp_instr.op_type == cpu_op_type_t::OP_STORE) {
                                     if (lsq_.can_dispatch_store()) {
-                                        // Stores buffer in the SQ, but NEVER commit to cache!
                                         lsq_.dispatch_store(wp_instr);
                                     }
                                 }
@@ -199,15 +338,15 @@ cpu_core_t::process_memref(const memref_t &memref)
                         }
                     }
 
-                    // 2. Once the branch resolves after its penalty, squash younger speculative instructions!
-                    size_t squashed = rob_.squash_after(instr.seq_id);
-                    scoreboard_.squash_after(instr.seq_id);
-                    lsq_.squash_after(instr.seq_id);
+                    // 2. TID-scoped squash: only squash younger speculative instructions of THIS thread!
+                    size_t squashed = rob_.squash_after(instr.seq_id, instr.tid);
+                    get_scoreboard_for_tid(instr.tid).squash_after(instr.seq_id);
+                    lsq_.squash_after(instr.seq_id, instr.tid);
                     wrong_path_engine_.record_squash(squashed);
                 }
             }
         }
-        last_pc_ = instr.pc;
+        last_pc_by_tid_[instr.tid] = instr.pc;
     } else if (memref.data.type == TRACE_TYPE_READ) {
         // Data Load instruction.
         instr.pc = memref.data.pc;
@@ -218,6 +357,7 @@ cpu_core_t::process_memref(const memref_t &memref)
         instr.dest_reg = static_cast<int>((instr.mem_addr >> 3) % 32);
         instr.src_regs.push_back(static_cast<int>((instr.pc >> 3) % 32));
         ++total_loads_;
+        ++get_or_create_pid_stats(instr.pid).loads;
     } else if (memref.data.type == TRACE_TYPE_WRITE) {
         // Data Store instruction.
         instr.pc = memref.data.pc;
@@ -229,6 +369,7 @@ cpu_core_t::process_memref(const memref_t &memref)
         instr.src_regs.push_back(static_cast<int>((instr.pc >> 3) % 32));
         instr.src_regs.push_back(static_cast<int>((instr.mem_addr >> 3) % 32));
         ++total_stores_;
+        ++get_or_create_pid_stats(instr.pid).stores;
     } else {
         // Non-memory, non-instruction markers do not consume pipeline slots.
         return true;
@@ -249,6 +390,7 @@ cpu_core_t::process_memref(const memref_t &memref)
         size_t committed = rob_.commit(knobs_.commit_width, current_cycle_ + 1000000000ULL, retired_instrs);
         total_instructions_retired_ += committed;
         for (const auto &ret_instr : retired_instrs) {
+            ++get_or_create_pid_stats(ret_instr.pid).instructions_retired;
             if (ret_instr.op_type == cpu_op_type_t::OP_LOAD) {
                 lsq_.commit_load(ret_instr.seq_id);
             } else if (ret_instr.op_type == cpu_op_type_t::OP_STORE) {
@@ -280,6 +422,7 @@ cpu_core_t::dispatch_instruction(dyn_instruction_t &instr)
             }
             total_instructions_retired_ += committed;
             for (const auto &ret_instr : retired_instrs) {
+                ++get_or_create_pid_stats(ret_instr.pid).instructions_retired;
                 if (ret_instr.op_type == cpu_op_type_t::OP_LOAD) {
                     lsq_.commit_load(ret_instr.seq_id);
                 } else if (ret_instr.op_type == cpu_op_type_t::OP_STORE) {
@@ -290,9 +433,19 @@ cpu_core_t::dispatch_instruction(dyn_instruction_t &instr)
             lsq_.drain_stores(knobs_.commit_width, drained_stores);
         }
     } else {
+        smt_pid_stats_t &ps_stall = get_or_create_pid_stats(instr.pid);
         while (!rob_.can_dispatch() ||
                (instr.op_type == cpu_op_type_t::OP_LOAD && !lsq_.can_dispatch_load()) ||
                (instr.op_type == cpu_op_type_t::OP_STORE && !lsq_.can_dispatch_store())) {
+            if (!rob_.can_dispatch()) {
+                ++ps_stall.rob_full_stalls;
+            }
+            if (instr.op_type == cpu_op_type_t::OP_LOAD && !lsq_.can_dispatch_load()) {
+                ++ps_stall.lq_full_stalls;
+            }
+            if (instr.op_type == cpu_op_type_t::OP_STORE && !lsq_.can_dispatch_store()) {
+                ++ps_stall.sq_full_stalls;
+            }
             // Advance clock to allow in-flight instructions to finish and retire.
             step_cycles(1);
         }
@@ -302,26 +455,43 @@ cpu_core_t::dispatch_instruction(dyn_instruction_t &instr)
     instr.dispatch_cycle = current_cycle_;
     instr.stage = pipeline_stage_t::STAGE_DISPATCH;
 
-    // Dispatch into the Reorder Buffer.
+    smt_pid_stats_t &ps = get_or_create_pid_stats(instr.pid);
+    // Dispatch into the shared Reorder Buffer.
     rob_.dispatch(instr);
-
-    // Dispatch into the Load-Store Queue if a memory operation.
-    if (instr.op_type == cpu_op_type_t::OP_LOAD) {
-        lsq_.dispatch_load(instr);
-    } else if (instr.op_type == cpu_op_type_t::OP_STORE) {
-        lsq_.dispatch_store(instr);
+    ++ps.rob_dispatches;
+    size_t rob_pk = rob_.get_pid_peak_occupancy(instr.pid);
+    if (rob_pk > ps.peak_rob_occupancy) {
+        ps.peak_rob_occupancy = rob_pk;
     }
 
-    // Allocate destination register in the scoreboard.
-    scoreboard_.allocate_destination(instr);
+    // Dispatch into the shared Load-Store Queue if a memory operation.
+    if (instr.op_type == cpu_op_type_t::OP_LOAD) {
+        lsq_.dispatch_load(instr);
+        ++ps.lq_dispatches;
+        size_t lq_pk = lsq_.get_pid_lq_peak_occupancy(instr.pid);
+        if (lq_pk > ps.peak_lq_occupancy) {
+            ps.peak_lq_occupancy = lq_pk;
+        }
+    } else if (instr.op_type == cpu_op_type_t::OP_STORE) {
+        lsq_.dispatch_store(instr);
+        ++ps.sq_dispatches;
+        size_t sq_pk = lsq_.get_pid_sq_peak_occupancy(instr.pid);
+        if (sq_pk > ps.peak_sq_occupancy) {
+            ps.peak_sq_occupancy = sq_pk;
+        }
+    }
+
+    // Allocate destination register in this thread's architectural register scoreboard.
+    get_scoreboard_for_tid(instr.tid).allocate_destination(instr);
 }
 
 void
 cpu_core_t::execute_instruction(dyn_instruction_t &instr)
 {
-    // Evaluate when all source register operands become ready via the scoreboard.
+    register_scoreboard_t &tid_sb = get_scoreboard_for_tid(instr.tid);
+    // Evaluate when all source register operands become ready via this thread's scoreboard.
     uint64_t operand_ready_cycle = current_cycle_;
-    scoreboard_.check_sources_ready(instr, current_cycle_, operand_ready_cycle);
+    tid_sb.check_sources_ready(instr, current_cycle_, operand_ready_cycle);
 
     // Earliest issue cycle is max(current_cycle_, operand_ready_cycle).
     uint64_t issue_cycle = std::max(current_cycle_, operand_ready_cycle);
@@ -334,14 +504,20 @@ cpu_core_t::execute_instruction(dyn_instruction_t &instr)
     if (instr.op_type == cpu_op_type_t::OP_LOAD) {
         instr.stage = pipeline_stage_t::STAGE_MEMORY;
         uint64_t forwarding_store_id = 0;
-        // 1. Probe Store Queue for Store-to-Load Forwarding!
+        // 1. Probe Store Queue for Store-to-Load Forwarding (PID-isolated for SMT safety)!
         if (lsq_.check_store_forwarding(instr.seq_id, instr.mem_addr, instr.mem_size,
-                                        forwarding_store_id)) {
+                                        forwarding_store_id, instr.pid)) {
             // Store forwarding hit: 1 cycle latency bypass without accessing cache/TLB!
             completion_cycle = issue_cycle + 1;
+            ++get_or_create_pid_stats(instr.pid).lsq_forwardings;
+            if (vma_mmu_tracker_ != nullptr) {
+                vma_mmu_tracker_->record_forwarded_data_access(
+                    instr.pid, instr.mem_addr, instr.mem_size);
+            }
         } else {
             // 2. Not forwarded: must access DTLB and 3-level data cache hierarchy.
             uint64_t tlb_latency = 1; // Default 1-cycle L1 DTLB hit.
+            tlb_access_result_t t_res;
             if (dtlb_ != nullptr) {
                 memref_t memref = {};
                 memref.data.type = TRACE_TYPE_READ;
@@ -350,25 +526,47 @@ cpu_core_t::execute_instruction(dyn_instruction_t &instr)
                 memref.data.pid = instr.pid;
                 memref.data.tid = instr.tid;
                 memref.data.pc = instr.pc;
-                tlb_access_result_t t_res = dtlb_->request_with_latency(memref);
+                t_res = dtlb_->request_with_latency(memref);
                 tlb_latency = t_res.latency_cycles;
+                record_pid_tlb_outcome(instr.pid, /*is_instr=*/false, t_res);
                 if (t_res.is_page_fault) {
                     page_fault_stall_cycles_ += (tlb_latency > 1) ? (tlb_latency - 1) : 0; // Record load page fault penalty.
                 }
             }
+            if (vma_mmu_tracker_ != nullptr) {
+                vma_mmu_tracker_->record_data_access(
+                    instr.pid, instr.mem_addr, instr.mem_size, t_res);
+            }
 
-            // 3. Probe 3-Level Data Cache Hierarchy (L1D -> L2 -> L3 -> DRAM).
+            // 3. Probe 3-Level Data Cache Hierarchy using physical address tag!
             uint64_t cache_latency = 4; // Default L1D hit latency.
             if (cache_hierarchy_ != nullptr) {
                 memref_t memref = {};
                 memref.data.type = TRACE_TYPE_READ;
-                memref.data.addr = instr.mem_addr;
+                memref.data.addr = t_res.has_paddr ? t_res.paddr : instr.mem_addr;
                 memref.data.size = instr.mem_size;
                 memref.data.pid = instr.pid;
                 memref.data.tid = instr.tid;
                 memref.data.pc = instr.pc;
+                int64_t l1d_m_before = (cache_hierarchy_->get_l1d_mshr(knobs_.core_id) != nullptr)
+                    ? cache_hierarchy_->get_l1d_mshr(knobs_.core_id)->get_stats().total_allocations : 0;
+                int64_t l2_m_before = (cache_hierarchy_->get_l2_mshr(knobs_.core_id) != nullptr)
+                    ? cache_hierarchy_->get_l2_mshr(knobs_.core_id)->get_stats().total_allocations : 0;
+                int64_t l3_m_before = (cache_hierarchy_->get_l3_mshr() != nullptr)
+                    ? cache_hierarchy_->get_l3_mshr()->get_stats().total_allocations : 0;
+
                 cache_access_result_t c_res = cache_hierarchy_->request(knobs_.core_id, memref);
                 cache_latency = c_res.latency_cycles;
+
+                int64_t l1d_m_after = (cache_hierarchy_->get_l1d_mshr(knobs_.core_id) != nullptr)
+                    ? cache_hierarchy_->get_l1d_mshr(knobs_.core_id)->get_stats().total_allocations : 0;
+                int64_t l2_m_after = (cache_hierarchy_->get_l2_mshr(knobs_.core_id) != nullptr)
+                    ? cache_hierarchy_->get_l2_mshr(knobs_.core_id)->get_stats().total_allocations : 0;
+                int64_t l3_m_after = (cache_hierarchy_->get_l3_mshr() != nullptr)
+                    ? cache_hierarchy_->get_l3_mshr()->get_stats().total_allocations : 0;
+                record_pid_cache_outcome(instr.pid, /*is_instr=*/false, c_res,
+                                         0, l1d_m_after - l1d_m_before,
+                                         l2_m_after - l2_m_before, l3_m_after - l3_m_before);
             }
 
             // Total load completion latency: translation latency + cache latency.
@@ -384,27 +582,26 @@ cpu_core_t::execute_instruction(dyn_instruction_t &instr)
     } else if (instr.op_type == cpu_op_type_t::OP_STORE) {
         // Translate store memory address via L1 Data TLB during Address Generation (AGU).
         uint64_t tlb_latency = 1; // Default 1-cycle translation.
+        tlb_access_result_t t_res;
         if (dtlb_ != nullptr) {
-            // Build synthetic memory reference for store DTLB translation.
             memref_t memref = {};
-            // Set operation type to memory store.
             memref.data.type = TRACE_TYPE_WRITE;
-            // Set store target address.
             memref.data.addr = instr.mem_addr;
-            // Set store byte width.
             memref.data.size = instr.mem_size;
-            // Set process identifier.
             memref.data.pid = instr.pid;
-            // Set thread identifier.
             memref.data.tid = instr.tid;
-            // Set instruction program counter.
             memref.data.pc = instr.pc;
-            // Route store memory reference through L1 DTLB with exact translation latency.
-            tlb_access_result_t t_res = dtlb_->request_with_latency(memref);
+            t_res = dtlb_->request_with_latency(memref);
             tlb_latency = t_res.latency_cycles;
+            record_pid_tlb_outcome(instr.pid, /*is_instr=*/false, t_res);
             if (t_res.is_page_fault) {
                 page_fault_stall_cycles_ += (tlb_latency > 1) ? (tlb_latency - 1) : 0; // Record store page fault penalty.
             }
+        }
+        instr.mem_paddr = t_res.has_paddr ? t_res.paddr : instr.mem_addr;
+        if (vma_mmu_tracker_ != nullptr) {
+            vma_mmu_tracker_->record_data_access(
+                instr.pid, instr.mem_addr, instr.mem_size, t_res);
         }
         // Store address calculation and translation completes at issue_cycle + tlb_latency.
         // It writes to Store Queue and drains to L1D upon in-order ROB commit.
@@ -414,8 +611,8 @@ cpu_core_t::execute_instruction(dyn_instruction_t &instr)
         completion_cycle = issue_cycle + knobs_.alu_latency;
     }
 
-    // Publish result to the scoreboard on writeback.
-    scoreboard_.mark_writeback(instr, completion_cycle);
+    // Publish result to this thread's scoreboard on writeback.
+    tid_sb.mark_writeback(instr, completion_cycle);
     // Mark instruction ready in the Reorder Buffer at completion_cycle.
     rob_.mark_ready(instr.seq_id, completion_cycle);
 }
@@ -434,6 +631,7 @@ cpu_core_t::step_cycles(uint64_t num_cycles)
 
         // Process retiring instructions.
         for (const auto &ret_instr : retired_instrs) {
+            ++get_or_create_pid_stats(ret_instr.pid).instructions_retired;
             if (ret_instr.op_type == cpu_op_type_t::OP_LOAD) {
                 // Retire load from Load Queue.
                 lsq_.commit_load(ret_instr.seq_id);
@@ -447,16 +645,41 @@ cpu_core_t::step_cycles(uint64_t num_cycles)
         std::vector<dyn_instruction_t> drained_stores;
         lsq_.drain_stores(knobs_.commit_width, drained_stores);
         for (const auto &st_instr : drained_stores) {
-            // Issue store write to the 3-level data cache hierarchy.
+            // Issue store write to the 3-level data cache hierarchy using physical address tag.
             if (cache_hierarchy_ != nullptr) {
                 memref_t memref = {};
                 memref.data.type = TRACE_TYPE_WRITE;
-                memref.data.addr = st_instr.mem_addr;
+                addr_t paddr = st_instr.mem_paddr;
+                if (paddr == 0 && dtlb_ != nullptr) {
+                    addr_t ppn = 0;
+                    page_size_kind_t kind = page_size_kind_t::PAGE_SIZE_4KB;
+                    if (dtlb_->lookup_entry(st_instr.pid, st_instr.mem_addr, &ppn, &kind)) {
+                        paddr = (ppn << 12) | (st_instr.mem_addr & 0xFFFULL);
+                    }
+                }
+                memref.data.addr = (paddr != 0) ? paddr : st_instr.mem_addr;
                 memref.data.size = st_instr.mem_size;
                 memref.data.pid = st_instr.pid;
                 memref.data.tid = st_instr.tid;
                 memref.data.pc = st_instr.pc;
-                cache_hierarchy_->request(knobs_.core_id, memref);
+                int64_t l1d_m_before = (cache_hierarchy_->get_l1d_mshr(knobs_.core_id) != nullptr)
+                    ? cache_hierarchy_->get_l1d_mshr(knobs_.core_id)->get_stats().total_allocations : 0;
+                int64_t l2_m_before = (cache_hierarchy_->get_l2_mshr(knobs_.core_id) != nullptr)
+                    ? cache_hierarchy_->get_l2_mshr(knobs_.core_id)->get_stats().total_allocations : 0;
+                int64_t l3_m_before = (cache_hierarchy_->get_l3_mshr() != nullptr)
+                    ? cache_hierarchy_->get_l3_mshr()->get_stats().total_allocations : 0;
+
+                cache_access_result_t c_res = cache_hierarchy_->request(knobs_.core_id, memref);
+
+                int64_t l1d_m_after = (cache_hierarchy_->get_l1d_mshr(knobs_.core_id) != nullptr)
+                    ? cache_hierarchy_->get_l1d_mshr(knobs_.core_id)->get_stats().total_allocations : 0;
+                int64_t l2_m_after = (cache_hierarchy_->get_l2_mshr(knobs_.core_id) != nullptr)
+                    ? cache_hierarchy_->get_l2_mshr(knobs_.core_id)->get_stats().total_allocations : 0;
+                int64_t l3_m_after = (cache_hierarchy_->get_l3_mshr() != nullptr)
+                    ? cache_hierarchy_->get_l3_mshr()->get_stats().total_allocations : 0;
+                record_pid_cache_outcome(st_instr.pid, /*is_instr=*/false, c_res,
+                                         0, l1d_m_after - l1d_m_before,
+                                         l2_m_after - l2_m_before, l3_m_after - l3_m_before);
             }
         }
     }
@@ -475,6 +698,7 @@ cpu_core_t::flush_and_drain_pipeline()
             }
             total_instructions_retired_ += committed;
             for (const auto &ret_instr : retired_instrs) {
+                ++get_or_create_pid_stats(ret_instr.pid).instructions_retired;
                 if (ret_instr.op_type == cpu_op_type_t::OP_LOAD) {
                     lsq_.commit_load(ret_instr.seq_id);
                 } else if (ret_instr.op_type == cpu_op_type_t::OP_STORE) {
@@ -555,7 +779,11 @@ cpu_core_t::reset()
     current_cycle_ = 1;
     next_seq_id_ = 1;
     branch_recovery_until_cycle_ = 0;
-    last_pc_ = 0;
+    has_primary_tid_ = false;
+    primary_tid_ = 0;
+    smt_scoreboards_.clear();
+    last_pc_by_tid_.clear();
+    pid_stats_.clear();
     total_instructions_fetched_ = 0;
     total_instructions_retired_ = 0;
     total_loads_ = 0;

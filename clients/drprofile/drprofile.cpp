@@ -296,6 +296,8 @@ struct cached_vma_slot_t {
 };
 
 static constexpr size_t kVmaCacheSlots = 4;
+static constexpr size_t kVmaLruMaxCap = 16;
+static constexpr std::array<size_t, 5> kVmaLruCapacities = { 1, 2, 4, 8, 16 };
 
 struct per_thread_t {
     uint64_t total_loads = 0;
@@ -320,6 +322,13 @@ struct per_thread_t {
     uint64_t flush_seq = 0;
     std::vector<uint64_t> flush_vma_stamp;
     std::vector<uint32_t> flush_active_vmas;
+
+    // Analytical fully-associative LRU VMA buffer (Mattson stack of depth 16).
+    // Evaluates capacities C in {1, 2, 4, 8, 16} simultaneously in one pass.
+    uint32_t vma_lru_stack[kVmaLruMaxCap] = {};
+    size_t vma_lru_len = 0;
+    uint64_t vma_lru_pos_hits[kVmaLruMaxCap] = {};
+    uint64_t vma_lru_misses = 0;
 };
 
 // -----------------------------------------------------------------------------
@@ -369,6 +378,8 @@ static uint64_t g_unmatched_reads = 0;
 static uint64_t g_unmatched_writes = 0;
 static uint64_t g_dr_internal_reads = 0;
 static uint64_t g_dr_internal_writes = 0;
+static uint64_t g_vma_lru_pos_hits[kVmaLruMaxCap] = {};
+static uint64_t g_vma_lru_misses = 0;
 static std::unordered_map<uint64_t, page_stats_t> g_data_pages;
 
 // Per-window active data VMA sets (protected by g_window_lock).
@@ -843,6 +854,34 @@ process_mem_buffer(per_thread_t *tdata, void *buf_base, size_t size)
             ps.reads++;
         }
 
+        // Analytical fully-associative LRU VMA buffer lookup (Mattson stack, C=1,2,4,8,16).
+        if (slot_id != kVmaIdUnmatched) {
+            if (tdata->vma_lru_len > 0 && tdata->vma_lru_stack[0] == slot_id) {
+                // Fast-path MRU hit (hits every capacity C >= 1).
+                tdata->vma_lru_pos_hits[0]++;
+            } else {
+                size_t pos = 1;
+                while (pos < tdata->vma_lru_len && tdata->vma_lru_stack[pos] != slot_id)
+                    pos++;
+                if (pos < tdata->vma_lru_len) {
+                    // Hit at stack depth `pos` (hits every capacity C >= pos + 1).
+                    tdata->vma_lru_pos_hits[pos]++;
+                    for (size_t k = pos; k > 0; --k)
+                        tdata->vma_lru_stack[k] = tdata->vma_lru_stack[k - 1];
+                    tdata->vma_lru_stack[0] = slot_id;
+                } else {
+                    // Miss at all capacities <= 16: insert at MRU and evict LRU if full.
+                    tdata->vma_lru_misses++;
+                    size_t shift_end = (tdata->vma_lru_len < kVmaLruMaxCap)
+                                           ? tdata->vma_lru_len++
+                                           : (kVmaLruMaxCap - 1);
+                    for (size_t k = shift_end; k > 0; --k)
+                        tdata->vma_lru_stack[k] = tdata->vma_lru_stack[k - 1];
+                    tdata->vma_lru_stack[0] = slot_id;
+                }
+            }
+        }
+
         // Record distinct active app VMA in this flush for instruction-window tracking.
         if (track_windows && slot_id != kVmaIdUnmatched) {
             if (slot_id >= tdata->flush_vma_stamp.size())
@@ -1048,6 +1087,9 @@ event_thread_exit(void *drcontext)
     g_unmatched_writes += tdata->unmatched_writes;
     g_dr_internal_reads += tdata->dr_internal_reads;
     g_dr_internal_writes += tdata->dr_internal_writes;
+    for (size_t p = 0; p < kVmaLruMaxCap; ++p)
+        g_vma_lru_pos_hits[p] += tdata->vma_lru_pos_hits[p];
+    g_vma_lru_misses += tdata->vma_lru_misses;
 
     // Merge per-thread VMA page tables into global page table AND global VMAProfiles.
     dr_rwlock_write_lock(g_vma_rwlock);
@@ -1794,6 +1836,39 @@ event_exit(void)
         out << "vma_active_hist_gt16, " << win_hist[7] << "\n";
     }
 
+    // Analytical fully-associative LRU VMA buffer sweep for capacities {1, 2, 4, 8, 16}.
+    uint64_t vma_buf_lookups = g_vma_lru_misses;
+    for (size_t p = 0; p < kVmaLruMaxCap; ++p)
+        vma_buf_lookups += g_vma_lru_pos_hits[p];
+
+    std::array<uint64_t, 5> vma_buf_hits = {};
+    std::array<uint64_t, 5> vma_buf_misses = {};
+    std::array<double, 5> vma_buf_hit_pct = {};
+    for (size_t ci = 0; ci < kVmaLruCapacities.size(); ++ci) {
+        size_t cap = kVmaLruCapacities[ci];
+        uint64_t h = 0;
+        for (size_t p = 0; p < cap; ++p)
+            h += g_vma_lru_pos_hits[p];
+        vma_buf_hits[ci] = h;
+        vma_buf_misses[ci] = vma_buf_lookups - h;
+        vma_buf_hit_pct[ci] = pct(h, vma_buf_lookups);
+    }
+
+    out << "--------------------------------------------------------------------------------\n";
+    out << "[VMA BUFFER LRU SWEEP]\n";
+    out << "vma_buf_total_lookups, " << vma_buf_lookups << "\n";
+    out << "CAPACITY, HITS, MISSES, HIT_RATE_PCT, MISS_RATE_PCT, MPKI\n";
+    for (size_t ci = 0; ci < kVmaLruCapacities.size(); ++ci) {
+        double miss_pct = pct(vma_buf_misses[ci], vma_buf_lookups);
+        double mpki = (total_instrs > 0)
+                          ? (1000.0 * static_cast<double>(vma_buf_misses[ci]) /
+                             static_cast<double>(total_instrs))
+                          : 0.0;
+        out << kVmaLruCapacities[ci] << ", " << vma_buf_hits[ci] << ", "
+            << vma_buf_misses[ci] << ", " << vma_buf_hit_pct[ci] << ", "
+            << miss_pct << ", " << mpki << "\n";
+    }
+
     // Required [VMA PROFILE] CSV table matching specification C.
     out << "--------------------------------------------------------------------------------\n";
     out << "[VMA PROFILE]\n";
@@ -1981,7 +2056,9 @@ event_exit(void)
                        "window_size_instrs,windows_total,vma_active_avg,vma_active_median,"
                        "vma_active_p95,vma_active_p99,vma_active_max,"
                        "data_4kb_top10_pct,data_32kb_top1_pct,data_32kb_top4_pct,data_32kb_top16_pct,"
-                       "data_2mb_top1_pct,data_2mb_top4_pct,data_vma_top1_pct,data_vma_top4_pct\n";
+                       "data_2mb_top1_pct,data_2mb_top4_pct,data_vma_top1_pct,data_vma_top4_pct,"
+                       "vma_buf_lookups,vma_buf_hit_pct_1,vma_buf_hit_pct_2,vma_buf_hit_pct_4,"
+                       "vma_buf_hit_pct_8,vma_buf_hit_pct_16\n";
             }
             std::string lbl = op_label.get_value();
             if (lbl.empty())
@@ -2005,7 +2082,11 @@ event_exit(void)
                 << pct(sum_top_n_4k(10), total_data_refs) << ","
                 << g_topk_32kb[0] << "," << g_topk_32kb[2] << "," << g_topk_32kb[4] << ","
                 << g_topk_2mb[0] << "," << g_topk_2mb[2] << ","
-                << g_topk_vma[0] << "," << g_topk_vma[2] << "\n";
+                << g_topk_vma[0] << "," << g_topk_vma[2] << ","
+                << vma_buf_lookups << ","
+                << vma_buf_hit_pct[0] << "," << vma_buf_hit_pct[1] << ","
+                << vma_buf_hit_pct[2] << "," << vma_buf_hit_pct[3] << ","
+                << vma_buf_hit_pct[4] << "\n";
             std::string csv_str = csv.str();
             dr_write_file(cf, csv_str.data(), csv_str.size());
             dr_close_file(cf);

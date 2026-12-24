@@ -399,9 +399,11 @@ champsim_trace_reader_t::get_next_memref(memref_t &memref)
             return false; // Reached EOF.
         }
 
-        // Determine PID and TID (use CloudSuite ASID if valid, else default).
-        memref_pid_t pid = (gen.asid[0] != 0xff) ? static_cast<memref_pid_t>(gen.asid[0]) : pid_;
-        memref_tid_t tid = (gen.asid[1] != 0xff) ? static_cast<memref_tid_t>(gen.asid[1]) : tid_;
+        // Determine PID and TID (use CloudSuite ASID if valid and not overridden for SMT).
+        memref_pid_t pid =
+            (!force_pid_tid_ && gen.asid[0] != 0xff) ? static_cast<memref_pid_t>(gen.asid[0]) : pid_;
+        memref_tid_t tid =
+            (!force_pid_tid_ && gen.asid[1] != 0xff) ? static_cast<memref_tid_t>(gen.asid[1]) : tid_;
 
         // 1. Enqueue the instruction fetch reference.
         memref_t fetch_ref = {};
@@ -446,6 +448,42 @@ champsim_trace_reader_t::get_next_memref(memref_t &memref)
     memref_queue_.pop();
     ++memrefs_emitted_;
     return true;
+}
+
+uint64_t
+champsim_trace_reader_t::step_instructions(cpu_simulator_t &sim, uint64_t max_instructions)
+{
+    if (max_instructions == 0) {
+        return 0;
+    }
+    if (!is_open()) {
+        if (!open()) {
+            return 0;
+        }
+    }
+
+    uint64_t stepped = 0;
+    while (stepped < max_instructions) {
+        // First drain any leftover memory refs belonging to an already-started instruction.
+        if (memref_queue_.empty()) {
+            memref_t first_ref;
+            if (!get_next_memref(first_ref)) {
+                break; // EOF
+            }
+            sim.process_memref(first_ref);
+            if (type_is_instr(first_ref.instr.type)) {
+                ++stepped;
+            }
+        }
+        // Drain all remaining loads/stores for this instruction so instructions never split mid-op.
+        while (!memref_queue_.empty()) {
+            memref_t sub_ref = memref_queue_.front();
+            memref_queue_.pop();
+            ++memrefs_emitted_;
+            sim.process_memref(sub_ref);
+        }
+    }
+    return stepped;
 }
 
 uint64_t
