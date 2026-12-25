@@ -97,6 +97,7 @@ struct cpu_core_knobs_t {
         , enable_wrong_path(true)              // Enable speculative wrong-path execution.
         , max_speculative_depth(32)            // Max instructions fetched along wrong path.
         , fast_timing(false)                   // Enable non-blocking analytical queuing timing engine.
+        , page_fault_penalty(2000)             // OS demand page fault handler penalty in cycles.
     {
     }
 
@@ -114,6 +115,7 @@ struct cpu_core_knobs_t {
     bool enable_wrong_path;                    // Whether to simulate speculative wrong-path execution.
     size_t max_speculative_depth;              // Maximum speculative instructions fetched on wrong path.
     bool fast_timing;                          // Whether to use fast analytical queuing timing engine.
+    uint64_t page_fault_penalty;               // OS demand page fault handler penalty in cycles.
 };
 
 /**
@@ -259,7 +261,8 @@ public:
 
     // Query methods.
     uint64_t get_current_cycle() const { return current_cycle_; } // Return current simulation clock cycle.
-    int64_t total_instructions_retired() const { return total_instructions_retired_; } // Committed instructions.
+    int64_t total_instructions_retired() const { return total_instructions_retired_; } // Committed architectural instructions.
+    int64_t total_uops_retired() const { return total_uops_retired_; } // Total committed ROB entries (instrs + loads + stores).
     int64_t total_instructions_fetched() const { return total_instructions_fetched_; } // Fetched instructions.
     int64_t total_loads() const { return total_loads_; } // Total load operations.
     int64_t total_stores() const { return total_stores_; } // Total store operations.
@@ -340,7 +343,8 @@ private:
 
     // Statistics counters.
     int64_t total_instructions_fetched_ = 0;   // Instructions fetched into pipeline.
-    int64_t total_instructions_retired_ = 0;   // Instructions committed from the ROB.
+    int64_t total_instructions_retired_ = 0;   // Architectural instructions committed from the ROB.
+    int64_t total_uops_retired_ = 0;           // Total ROB entries committed (instrs + load/store uops).
     int64_t total_loads_ = 0;                  // Total load instructions executed.
     int64_t total_stores_ = 0;                 // Total store instructions executed.
     int64_t branch_squash_cycles_ = 0;         // Cycles lost to branch misprediction flushes.

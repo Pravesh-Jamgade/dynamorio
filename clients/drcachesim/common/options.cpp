@@ -591,12 +591,12 @@ droption_t<uint64_t> op_smt_quantum(
     "sharing a single core so they simultaneously contend for ROB, LSQ, caches, MSHRs, and TLBs.");
 
 droption_t<std::string> op_roi_mode(
-    DROPTION_SCOPE_FRONTEND, "roi_mode", "off",
+    DROPTION_SCOPE_ALL, "roi_mode", "off",
     "ROI simulation gating mode for -record_function markers: off, func, or after_func",
-    "Controls how cpu_simulator_t gates simulation on -record_function markers: "
+    "Controls how the tracer and cpu_simulator_t gate simulation on -record_function markers: "
     "'off' simulates the entire program (default); "
-    "'func' simulates only while inside an intercepted -record_function call (and its callees); "
-    "'after_func' skips setup and begins simulating once the first intercepted -record_function returns.");
+    "'func' fast-forwards pre-ROI in FUNC_ONLY mode and simulates only inside wrapped calls; "
+    "'after_func' fast-forwards pre-ROI in FUNC_ONLY mode until the first wrapped call returns.");
 
 droption_t<uint64_t> op_heartbeat_interval(
     DROPTION_SCOPE_FRONTEND, "heartbeat_interval", 10000000ULL, // Default 10M instructions.

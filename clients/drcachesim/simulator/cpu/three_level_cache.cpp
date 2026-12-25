@@ -146,8 +146,40 @@ three_level_cache_t::~three_level_cache_t()
     // unique_ptr automatically cleans up all cache devices and statistics objects.
 }
 
+namespace {
+
+// Allocates or coalesces a miss in `mshr` at `current_cycle`, retiring completed fills
+// first and advancing through any structural full stall so allocation always succeeds.
+bool
+allocate_or_coalesce_mshr(mshr_table_t *mshr, uint64_t addr, uint64_t current_cycle,
+                          uint64_t fill_latency, cpu_op_type_t op_type, uint64_t ref_id,
+                          uint64_t &stall_out)
+{
+    stall_out = 0;
+    if (mshr == nullptr) {
+        return false;
+    }
+    mshr->retire_completed_fills(current_cycle);
+    mshr_entry_t *existing = mshr->lookup(addr);
+    if (existing != nullptr) {
+        mshr->coalesce_secondary(existing, ref_id);
+        return true; // Coalesced onto an already in-flight line fill.
+    }
+    uint64_t eff_cycle = current_cycle;
+    if (mshr->is_full()) {
+        stall_out = mshr->get_cycles_until_next_available(current_cycle);
+        eff_cycle = current_cycle + stall_out;
+        mshr->retire_completed_fills(eff_cycle);
+    }
+    mshr->allocate(addr, eff_cycle, fill_latency, op_type, ref_id);
+    return false;
+}
+
+} // namespace
+
 cache_access_result_t
-three_level_cache_t::request(unsigned int core, const memref_t &memref)
+three_level_cache_t::request(unsigned int core, const memref_t &memref,
+                             uint64_t current_cycle)
 {
     // Initialize result structure.
     cache_access_result_t res;
@@ -159,7 +191,7 @@ three_level_cache_t::request(unsigned int core, const memref_t &memref)
 
     // If the memory reference is an instruction fetch, route it to the L1I hierarchy!
     if (type_is_instr(memref.data.type)) {
-        return request_instruction(core, memref);
+        return request_instruction(core, memref, current_cycle);
     }
 
     // Check for RAW hazard against pending stores in L1D write queue.
@@ -173,16 +205,18 @@ three_level_cache_t::request(unsigned int core, const memref_t &memref)
         }
     }
 
-    // Enqueue into L1D queues.
+    // Enqueue into L1D queues (and dequeue on completion below).
     cache_queue_entry_t qentry;
     qentry.addr = memref.data.addr;
     qentry.size = memref.data.size;
     qentry.op_type = (memref.data.type == TRACE_TYPE_WRITE) ? cpu_op_type_t::OP_STORE : cpu_op_type_t::OP_LOAD;
     qentry.ref_id = memref.data.pc;
+    bool enq_wq = false;
+    bool enq_rq = false;
     if (memref.data.type == TRACE_TYPE_WRITE) {
-        l1d_wqs_[core]->enqueue(qentry, 0);
+        enq_wq = l1d_wqs_[core]->enqueue(qentry, current_cycle);
     } else {
-        l1d_rqs_[core]->enqueue(qentry, 0);
+        enq_rq = l1d_rqs_[core]->enqueue(qentry, current_cycle);
     }
 
     // Capture hit counts across L1D, L2, and L3 prior to processing the reference.
@@ -224,21 +258,55 @@ three_level_cache_t::request(unsigned int core, const memref_t &memref)
             knobs_.l1d_latency + knobs_.l2_latency + knobs_.l3_latency + knobs_.dram_latency;
     }
 
-    // On L1D miss for demand reads, evaluate MSHR allocation or secondary coalescing!
+    // Track MSHR allocations/coalescing across every cache level that missed!
     if (!res.hit_l1d && memref.data.type != TRACE_TYPE_WRITE) {
-        mshr_entry_t *existing_mshr = l1d_mshrs_[core]->lookup(memref.data.addr);
-        if (existing_mshr != nullptr) {
-            // Secondary miss: coalesce onto in-flight line fill.
-            l1d_mshrs_[core]->coalesce_secondary(existing_mshr, memref.data.pc);
-            res.latency_cycles = 1; // Absorbed into in-flight line fill.
+        uint64_t l1_stall = 0;
+        bool l1_coalesced = allocate_or_coalesce_mshr(
+            l1d_mshrs_[core].get(), memref.data.addr, current_cycle, res.latency_cycles,
+            qentry.op_type, memref.data.pc, l1_stall);
+        if (l1_coalesced) {
+            res.latency_cycles = 1; // Absorbed into in-flight L1D line fill.
         } else {
-            uint64_t stall = 0;
-            if (l1d_mshrs_[core]->is_full()) {
-                stall = l1d_mshrs_[core]->get_cycles_until_next_available(0);
+            uint64_t extra_stall = l1_stall;
+            if (!res.hit_l2) {
+                uint64_t l2_fill_lat = res.hit_l3
+                    ? knobs_.l3_latency
+                    : (knobs_.l3_latency + knobs_.dram_latency);
+                uint64_t l2_stall = 0;
+                bool l2_enq = l2_rqs_[core]->enqueue(qentry, current_cycle + l1_stall);
+                bool l2_coalesced = allocate_or_coalesce_mshr(
+                    l2_mshrs_[core].get(), memref.data.addr, current_cycle + l1_stall,
+                    l2_fill_lat, qentry.op_type, memref.data.pc, l2_stall);
+                if (l2_enq) {
+                    cache_queue_entry_t tmp;
+                    l2_rqs_[core]->dequeue(tmp);
+                }
+                if (!l2_coalesced) {
+                    extra_stall += l2_stall;
+                    if (res.level == cache_hit_level_t::HIT_DRAM) {
+                        uint64_t l3_stall = 0;
+                        bool l3_enq = l3_rq_->enqueue(qentry, current_cycle + extra_stall);
+                        allocate_or_coalesce_mshr(
+                            l3_mshr_.get(), memref.data.addr, current_cycle + extra_stall,
+                            knobs_.dram_latency, qentry.op_type, memref.data.pc, l3_stall);
+                        if (l3_enq) {
+                            cache_queue_entry_t tmp;
+                            l3_rq_->dequeue(tmp);
+                        }
+                        extra_stall += l3_stall;
+                    }
+                }
             }
-            l1d_mshrs_[core]->allocate(memref.data.addr, 0, res.latency_cycles, qentry.op_type, memref.data.pc);
-            res.latency_cycles += stall;
+            res.latency_cycles += extra_stall;
         }
+    }
+
+    if (enq_wq) {
+        cache_queue_entry_t tmp;
+        l1d_wqs_[core]->dequeue(tmp);
+    } else if (enq_rq) {
+        cache_queue_entry_t tmp;
+        l1d_rqs_[core]->dequeue(tmp);
     }
 
     // Return the completed access outcome.
@@ -246,7 +314,8 @@ three_level_cache_t::request(unsigned int core, const memref_t &memref)
 }
 
 cache_access_result_t
-three_level_cache_t::request_instruction(unsigned int core, const memref_t &memref)
+three_level_cache_t::request_instruction(unsigned int core, const memref_t &memref,
+                                         uint64_t current_cycle)
 {
     // Initialize result structure.
     cache_access_result_t res;
@@ -262,7 +331,7 @@ three_level_cache_t::request_instruction(unsigned int core, const memref_t &memr
     qentry.size = memref.instr.size;
     qentry.op_type = cpu_op_type_t::OP_FETCH;
     qentry.ref_id = memref.instr.addr;
-    l1i_rqs_[core]->enqueue(qentry, 0);
+    bool enq_rq = l1i_rqs_[core]->enqueue(qentry, current_cycle);
 
     // Capture hit counts across L1I, L2, and L3 prior to processing the instruction fetch.
     int64_t pre_l1i_hits = l1i_stats_[core]->get_metric(metric_name_t::HITS);
@@ -303,21 +372,53 @@ three_level_cache_t::request_instruction(unsigned int core, const memref_t &memr
             knobs_.l1i_latency + knobs_.l2_latency + knobs_.l3_latency + knobs_.dram_latency;
     }
 
-    // On L1I miss, evaluate MSHR allocation or secondary coalescing!
+    // Track MSHR allocations/coalescing across L1I -> L2 -> L3 on misses!
     if (!res.hit_l1i) {
-        mshr_entry_t *existing_mshr = l1i_mshrs_[core]->lookup(memref.instr.addr);
-        if (existing_mshr != nullptr) {
-            // Secondary miss: coalesce onto in-flight line fill.
-            l1i_mshrs_[core]->coalesce_secondary(existing_mshr, memref.instr.addr);
+        uint64_t l1_stall = 0;
+        bool l1_coalesced = allocate_or_coalesce_mshr(
+            l1i_mshrs_[core].get(), memref.instr.addr, current_cycle, res.latency_cycles,
+            cpu_op_type_t::OP_FETCH, memref.instr.addr, l1_stall);
+        if (l1_coalesced) {
             res.latency_cycles = 1;
         } else {
-            uint64_t stall = 0;
-            if (l1i_mshrs_[core]->is_full()) {
-                stall = l1i_mshrs_[core]->get_cycles_until_next_available(0);
+            uint64_t extra_stall = l1_stall;
+            if (!res.hit_l2) {
+                uint64_t l2_fill_lat = res.hit_l3
+                    ? knobs_.l3_latency
+                    : (knobs_.l3_latency + knobs_.dram_latency);
+                uint64_t l2_stall = 0;
+                bool l2_enq = l2_rqs_[core]->enqueue(qentry, current_cycle + l1_stall);
+                bool l2_coalesced = allocate_or_coalesce_mshr(
+                    l2_mshrs_[core].get(), memref.instr.addr, current_cycle + l1_stall,
+                    l2_fill_lat, cpu_op_type_t::OP_FETCH, memref.instr.addr, l2_stall);
+                if (l2_enq) {
+                    cache_queue_entry_t tmp;
+                    l2_rqs_[core]->dequeue(tmp);
+                }
+                if (!l2_coalesced) {
+                    extra_stall += l2_stall;
+                    if (res.level == cache_hit_level_t::HIT_DRAM) {
+                        uint64_t l3_stall = 0;
+                        bool l3_enq = l3_rq_->enqueue(qentry, current_cycle + extra_stall);
+                        allocate_or_coalesce_mshr(
+                            l3_mshr_.get(), memref.instr.addr, current_cycle + extra_stall,
+                            knobs_.dram_latency, cpu_op_type_t::OP_FETCH,
+                            memref.instr.addr, l3_stall);
+                        if (l3_enq) {
+                            cache_queue_entry_t tmp;
+                            l3_rq_->dequeue(tmp);
+                        }
+                        extra_stall += l3_stall;
+                    }
+                }
             }
-            l1i_mshrs_[core]->allocate(memref.instr.addr, 0, res.latency_cycles, cpu_op_type_t::OP_FETCH, memref.instr.addr);
-            res.latency_cycles += stall;
+            res.latency_cycles += extra_stall;
         }
+    }
+
+    if (enq_rq) {
+        cache_queue_entry_t tmp;
+        l1i_rqs_[core]->dequeue(tmp);
     }
 
     // Return the completed access outcome.

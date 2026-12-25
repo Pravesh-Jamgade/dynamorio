@@ -440,9 +440,9 @@ In flags like `--roi-funcs "insert|3&find_leaf|3"` or `--roi-funcs "init_array|2
 
 | Metric Key | Meaning |
 | :--- | :--- |
-| `roi_mode` | Active gating mode (`off`, `func`, or `after_func`). |
+| `roi_mode` | Active gating mode (`off`, `func`, or `after_func`). In online `func`/`after_func` mode, the tracer automatically fast-forwards pre-ROI setup in `BBDUP_MODE_FUNC_ONLY` (zero memref piping) and checks `/proc/<pid>/pagemap` on ROI entry so pre-ROI Linux-resident pages never incur fake OS demand page faults. |
 | `roi_entries` | How many times a wrapped ROI function was entered (`FUNC_RETADDR`). Must be `> 0` to confirm the symbol matched and fired. |
-| `roi_skipped_refs` | References skipped outside the ROI (startup, table/tree construction, post-ROI teardown). |
+| `roi_skipped_refs` | References skipped inside the simulator outside ROI (in online `FUNC_ONLY` mode this is `0` for `after_func`, and counts only inter-call/post-ROI refs for `func`). Prints a `[ROI-SKIP]` heartbeat every 100M skipped refs when non-zero. |
 | `roi_active_refs` | References actually simulated inside the ROI (matches `-sim_refs` when capped, at which point simulation stops cleanly). |
 
 ---

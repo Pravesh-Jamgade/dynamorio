@@ -182,17 +182,19 @@ public:
      * @return Completed cache_access_result_t describing servicing level and latency.
      */
     cache_access_result_t
-    request(unsigned int core, const memref_t &memref);
+    request(unsigned int core, const memref_t &memref, uint64_t current_cycle = 0);
 
     /**
      * @brief Processes an instruction fetch reference through the private L1I -> L2 -> L3 hierarchy.
      *
      * @param core   Core index originating the instruction fetch.
      * @param memref The trace instruction fetch memory reference record.
+     * @param current_cycle Current processor clock cycle for MSHR allocation/retirement.
      * @return Completed cache_access_result_t describing servicing level and latency.
      */
     cache_access_result_t
-    request_instruction(unsigned int core, const memref_t &memref);
+    request_instruction(unsigned int core, const memref_t &memref,
+                        uint64_t current_cycle = 0);
 
     /**
      * @brief Processes an 8-byte Page Table Entry (PTE) physical read issued by the

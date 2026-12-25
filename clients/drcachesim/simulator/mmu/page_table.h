@@ -137,6 +137,8 @@ private:
 /**
  * @brief Represents the 4-level radix page table hierarchy for a single process (PID).
  */
+class mmu_address_space_manager_t;
+
 class radix_page_table_t {
 public:
     /**
@@ -229,6 +231,22 @@ public:
     lookup_non_faulting(addr_t vaddr, addr_t *phys_addr_out,
                         page_size_kind_t *kind_out = nullptr) const;
 
+    /**
+     * @brief Silently ensures a page touched prior to ROI is present in the radix tree
+     *        without recording a demand page fault or touching caches/TLBs.
+     */
+    void
+    touch_pre_roi_page(addr_t vaddr,
+                       const std::unordered_map<addr_t, addr_t> *external_v2p,
+                       const huge_page_detector_t *huge_detector);
+
+    // Associates this page table with its owning address space manager for pre-ROI checks.
+    void
+    set_owner_manager(const mmu_address_space_manager_t *owner_mgr)
+    {
+        owner_mgr_ = owner_mgr;
+    }
+
     // Returns the count of first-touch demand page faults serviced in this address space.
     uint64_t
     get_page_fault_count() const
@@ -248,6 +266,7 @@ private:
 
     memref_pid_t pid_;                              // Process ID owning this table.
     physical_frame_allocator_t *frame_allocator_;   // Non-owning pointer to allocator.
+    const mmu_address_space_manager_t *owner_mgr_ = nullptr; // Optional owner for pre-ROI checks.
     std::unique_ptr<radix_table_node_t> root_node_; // Level 4 (PML4) root table node.
     uint64_t page_fault_count_;                     // Number of demand page faults.
 };
@@ -268,9 +287,9 @@ public:
         addr_t data_phys_base = mmu_constants_t::DEFAULT_DATA_PHYS_BASE);
 
     /**
-     * @brief Virtual destructor.
+     * @brief Virtual destructor closing any cached /proc/<pid>/pagemap descriptors.
      */
-    virtual ~mmu_address_space_manager_t() = default;
+    virtual ~mmu_address_space_manager_t();
 
     /**
      * @brief Retrieves or lazily creates the radix_page_table_t for `pid`.
@@ -339,6 +358,28 @@ public:
     const std::unordered_map<addr_t, addr_t> *
     get_external_v2p_map(memref_pid_t pid) const;
 
+    /**
+     * @brief Silently pre-populates a virtual page in `pid`'s radix page table so pages
+     *        already initialized before ROI do not incur spurious OS demand page faults.
+     */
+    void
+    prepopulate_page(memref_pid_t pid, addr_t vaddr);
+
+    /**
+     * @brief Snapshots the target process's existing /proc/<pid>/maps VMA ranges at ROI
+     *        entry and opens /proc/<pid>/pagemap so pages already resident in RAM after
+     *        tracer FUNC_ONLY fast-forward do not trigger spurious demand page faults.
+     */
+    void
+    snapshot_pre_roi_vmas(memref_pid_t pid);
+
+    /**
+     * @brief Returns true if `vaddr` belongs to a pre-ROI VMA snapshot of `pid` and is
+     *        present/swapped in Linux's /proc/<pid>/pagemap (already faulted before ROI).
+     */
+    bool
+    is_pre_roi_resident_page(memref_pid_t pid, addr_t vaddr) const;
+
 private:
     // Shared physical frame allocator for all page table nodes and synthetic frames.
     physical_frame_allocator_t frame_allocator_;
@@ -348,6 +389,10 @@ private:
     std::unordered_map<memref_pid_t, std::unique_ptr<radix_page_table_t>> page_tables_;
     // Map from PID (or 0 for global) to external 4 KB v2p mappings.
     std::unordered_map<memref_pid_t, std::unordered_map<addr_t, addr_t>> external_v2p_;
+    // Sorted [start_va, end_va) VMA snapshots taken on ROI entry per PID.
+    std::unordered_map<memref_pid_t, std::vector<std::pair<addr_t, addr_t>>> pre_roi_vmas_;
+    // Cached read-only file descriptors for /proc/<pid>/pagemap per PID.
+    mutable std::unordered_map<memref_pid_t, int> pagemap_fds_;
 };
 
 } // namespace drmemtrace

@@ -426,13 +426,14 @@ For each benchmark we inspected both the C source (initialization vs. kernel loo
 
 #### 4.3. How the ROI Flags Work End-to-End
 
-1. **Stage 1 — Tracer (`-record_function "<sym>|<arg_count>[&<sym2>|<n>]"`)** (`clients/drcachesim/tracer/{tracer.cpp,func_trace.cpp}`):
+1. **Stage 1 — Tracer Fast-Forward (`-record_function "<sym>|<arg_count>"` + `BBDUP_MODE_FUNC_ONLY`)** (`clients/drcachesim/tracer/{tracer.cpp,func_trace.cpp}`):
    * On module load, DynamoRIO resolves each symbol via dynamic symbols (`dr_get_proc_address`) or ELF `.symtab` (`drsym_lookup_symbol`) and installs lightweight `drwrap` pre/post hooks on entry/exit.
-   * `-record_function` does **not** filter the trace by itself; it injects `TRACE_MARKER_TYPE_FUNC_ID` + `TRACE_MARKER_TYPE_FUNC_RETADDR` on function entry and `TRACE_MARKER_TYPE_FUNC_ID` + `TRACE_MARKER_TYPE_FUNC_RETVAL` on return directly into the online IPC stream. Passing `|0` skips argument recording while still emitting entry/exit markers. Multiple functions can be joined with `&`.
-2. **Stage 2 — Simulator Gating (`-roi_mode <off|func|after_func>`)** (`clients/drcachesim/simulator/cpu/cpu_simulator.cpp`):
-   * Even while skipping pre-ROI refs, `TRACE_MARKER_TYPE_SYSCALL` markers are still processed so `/proc/<pid>/maps` VMA tracking (`[VMA_MMU_STATS]`) stays accurate. Syscall-tagged `FUNC_ID` markers (`>= TRACE_FUNC_ID_SYSCALL_BASE`) are ignored so they never toggle ROI state.
-   * **`-roi_mode func`**: Tracks per-thread call depth (`roi_depth_by_tid_[tid]`), incrementing on `FUNC_RETADDR` and decrementing on `FUNC_RETVAL`. Simulates only while depth `> 0` (capturing all nested/child calls); skips pre-ROI and post-ROI refs.
-   * **`-roi_mode after_func`**: Skips startup/init refs until the first wrapped function returns (`FUNC_RETVAL`), setting `roi_barrier_passed_ = true`, then simulates all subsequent refs.
+   * When `-roi_mode func` or `-roi_mode after_func` is set in online mode, the tracer starts in DynamoRIO's **`BBDUP_MODE_FUNC_ONLY`** mode — **zero memory instrumentation and zero FIFO pipe traffic during pre-ROI setup** (50–100× faster than piping pre-ROI refs; e.g., building a 1M-element B-Tree takes ~2.7s instead of minutes).
+   * The instant the ROI trigger fires (first `FUNC_RETADDR` in `func` mode, or first `FUNC_RETVAL` in `after_func` mode), the tracer prints `[ROI] ROI trigger reached ... switching tracer to full memory tracing!` and flips atomically to `BBDUP_MODE_TRACE`, emitting `FUNC_ID` / `FUNC_RETADDR` / `FUNC_RETVAL` markers into the IPC pipe. Passing `|0` skips argument recording while still emitting entry/exit markers.
+2. **Stage 2 — Simulator Gating & Pre-ROI Resident Page Detection (`-roi_mode <off|func|after_func>`)** (`clients/drcachesim/simulator/cpu/cpu_simulator.cpp`, `mmu/page_table.cpp`):
+   * On ROI entry, `cpu_simulator_t` snapshots the target process's existing `/proc/<pid>/maps` VMAs and opens `/proc/<pid>/pagemap` (readable by non-root parent processes for Bit 63 `Present` / Bit 62 `Swapped`). Pages already faulted by Linux during `FUNC_ONLY` pre-ROI setup are mapped cleanly into `radix_page_table_t` with **zero spurious OS demand page faults** (while still performing full PTW radix walks and valid sector-sibling PTE loads).
+   * **`-roi_mode func`**: Tracks per-thread call depth (`roi_depth_by_tid_[tid]`), simulating only while depth `> 0` and skipping inter-call/post-ROI refs (printing `[ROI-SKIP]` progress every 100M skipped refs if any).
+   * **`-roi_mode after_func`**: Opens the ROI permanently on the first return (`FUNC_RETVAL`) from the barrier function.
    * **`-roi_mode off`** *(default when omitted)*: Simulates the entire process from entry.
 3. **Stage 3 — Clean Early Stop (`-sim_refs` vs. `-exit_after_tracing`)** (`cpu_simulator.cpp`, `clients/drcachesim/launcher.cpp`):
    * **`-sim_refs <N>`** counts **only active ROI references**. The moment `N` ROI references are simulated, `cpu_simulator_t` returns `false` with an empty error string, `drmemtrace_launcher` terminates the traced child cleanly (`SIGKILL` to break out of blocked pipe writes), writes the complete `-stats_file` CSV, and exits `0`.

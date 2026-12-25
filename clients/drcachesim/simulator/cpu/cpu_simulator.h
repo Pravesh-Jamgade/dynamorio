@@ -383,6 +383,8 @@ private:
     mutable uint64_t roi_entries_ = 0;                        // Number of ROI function entries observed.
     mutable uint64_t roi_skipped_refs_ = 0;                   // Non-marker refs skipped outside ROI.
     mutable uint64_t roi_active_refs_ = 0;                    // Non-marker refs simulated inside ROI.
+    mutable memref_pid_t last_pre_roi_pid_ = 0;               // 1-entry fast cache for silent pre-ROI page population.
+    mutable addr_t last_pre_roi_vpn_ = ~static_cast<addr_t>(0); // Last pre-populated 4 KB VPN.
 };
 
 } // namespace drmemtrace

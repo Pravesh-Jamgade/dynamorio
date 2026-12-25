@@ -236,8 +236,9 @@ cpu_core_t::process_memref(const memref_t &memref)
                     step_cycles(itlb_miss_penalty);
                 }
                 itlb_miss_stall_cycles_ += itlb_miss_penalty;
-                if (itlb_res.is_page_fault) {
-                    page_fault_stall_cycles_ += itlb_miss_penalty; // Track page fault stall cycles.
+                if (itlb_res.is_page_fault && knobs_.page_fault_penalty > 0) {
+                    // Isolate OS page-fault handler penalty (already included in step_cycles above).
+                    page_fault_stall_cycles_ += knobs_.page_fault_penalty;
                 }
             }
         }
@@ -257,7 +258,7 @@ cpu_core_t::process_memref(const memref_t &memref)
                 ? cache_hierarchy_->get_l3_mshr()->get_stats().total_allocations : 0;
 
             cache_access_result_t icache_res =
-                cache_hierarchy_->request_instruction(knobs_.core_id, icache_ref);
+                cache_hierarchy_->request_instruction(knobs_.core_id, icache_ref, current_cycle_);
 
             int64_t l1i_m_after = (cache_hierarchy_->get_l1i_mshr(knobs_.core_id) != nullptr)
                 ? cache_hierarchy_->get_l1i_mshr(knobs_.core_id)->get_stats().total_allocations : 0;
@@ -388,13 +389,15 @@ cpu_core_t::process_memref(const memref_t &memref)
         // In fast timing mode, commit completed instructions directly without waiting in a cycle-by-cycle loop.
         std::vector<dyn_instruction_t> retired_instrs;
         size_t committed = rob_.commit(knobs_.commit_width, current_cycle_ + 1000000000ULL, retired_instrs);
-        total_instructions_retired_ += committed;
+        total_uops_retired_ += committed;
         for (const auto &ret_instr : retired_instrs) {
-            ++get_or_create_pid_stats(ret_instr.pid).instructions_retired;
             if (ret_instr.op_type == cpu_op_type_t::OP_LOAD) {
                 lsq_.commit_load(ret_instr.seq_id);
             } else if (ret_instr.op_type == cpu_op_type_t::OP_STORE) {
                 lsq_.commit_store(ret_instr.seq_id);
+            } else {
+                ++total_instructions_retired_;
+                ++get_or_create_pid_stats(ret_instr.pid).instructions_retired;
             }
         }
         std::vector<dyn_instruction_t> drained_stores;
@@ -420,13 +423,15 @@ cpu_core_t::dispatch_instruction(dyn_instruction_t &instr)
             if (committed == 0) {
                 break;
             }
-            total_instructions_retired_ += committed;
+            total_uops_retired_ += committed;
             for (const auto &ret_instr : retired_instrs) {
-                ++get_or_create_pid_stats(ret_instr.pid).instructions_retired;
                 if (ret_instr.op_type == cpu_op_type_t::OP_LOAD) {
                     lsq_.commit_load(ret_instr.seq_id);
                 } else if (ret_instr.op_type == cpu_op_type_t::OP_STORE) {
                     lsq_.commit_store(ret_instr.seq_id);
+                } else {
+                    ++total_instructions_retired_;
+                    ++get_or_create_pid_stats(ret_instr.pid).instructions_retired;
                 }
             }
             std::vector<dyn_instruction_t> drained_stores;
@@ -529,8 +534,18 @@ cpu_core_t::execute_instruction(dyn_instruction_t &instr)
                 t_res = dtlb_->request_with_latency(memref);
                 tlb_latency = t_res.latency_cycles;
                 record_pid_tlb_outcome(instr.pid, /*is_instr=*/false, t_res);
-                if (t_res.is_page_fault) {
-                    page_fault_stall_cycles_ += (tlb_latency > 1) ? (tlb_latency - 1) : 0; // Record load page fault penalty.
+                if (t_res.is_page_fault && knobs_.page_fault_penalty > 0) {
+                    // Genuine OS demand page fault traps to kernel and serializes the core.
+                    uint64_t pf_pen = knobs_.page_fault_penalty;
+                    if (knobs_.fast_timing) {
+                        analytical_engine_.add_frontend_stall(pf_pen);
+                        current_cycle_ = analytical_engine_.get_current_cycle();
+                    } else {
+                        step_cycles(pf_pen);
+                    }
+                    page_fault_stall_cycles_ += pf_pen;
+                    tlb_latency = (tlb_latency > pf_pen) ? (tlb_latency - pf_pen) : 1;
+                    issue_cycle = std::max(current_cycle_, operand_ready_cycle);
                 }
             }
             if (vma_mmu_tracker_ != nullptr) {
@@ -555,7 +570,8 @@ cpu_core_t::execute_instruction(dyn_instruction_t &instr)
                 int64_t l3_m_before = (cache_hierarchy_->get_l3_mshr() != nullptr)
                     ? cache_hierarchy_->get_l3_mshr()->get_stats().total_allocations : 0;
 
-                cache_access_result_t c_res = cache_hierarchy_->request(knobs_.core_id, memref);
+                cache_access_result_t c_res =
+                    cache_hierarchy_->request(knobs_.core_id, memref, current_cycle_);
                 cache_latency = c_res.latency_cycles;
 
                 int64_t l1d_m_after = (cache_hierarchy_->get_l1d_mshr(knobs_.core_id) != nullptr)
@@ -594,8 +610,18 @@ cpu_core_t::execute_instruction(dyn_instruction_t &instr)
             t_res = dtlb_->request_with_latency(memref);
             tlb_latency = t_res.latency_cycles;
             record_pid_tlb_outcome(instr.pid, /*is_instr=*/false, t_res);
-            if (t_res.is_page_fault) {
-                page_fault_stall_cycles_ += (tlb_latency > 1) ? (tlb_latency - 1) : 0; // Record store page fault penalty.
+            if (t_res.is_page_fault && knobs_.page_fault_penalty > 0) {
+                // Genuine OS demand page fault traps to kernel and serializes the core.
+                uint64_t pf_pen = knobs_.page_fault_penalty;
+                if (knobs_.fast_timing) {
+                    analytical_engine_.add_frontend_stall(pf_pen);
+                    current_cycle_ = analytical_engine_.get_current_cycle();
+                } else {
+                    step_cycles(pf_pen);
+                }
+                page_fault_stall_cycles_ += pf_pen;
+                tlb_latency = (tlb_latency > pf_pen) ? (tlb_latency - pf_pen) : 1;
+                issue_cycle = std::max(current_cycle_, operand_ready_cycle);
             }
         }
         instr.mem_paddr = t_res.has_paddr ? t_res.paddr : instr.mem_addr;
@@ -623,21 +649,27 @@ cpu_core_t::step_cycles(uint64_t num_cycles)
     // Advance simulation clock by num_cycles.
     for (uint64_t c = 0; c < num_cycles; ++c) {
         ++current_cycle_;
+        if (cache_hierarchy_ != nullptr) {
+            cache_hierarchy_->tick_mshrs(current_cycle_);
+        }
 
         // 1. In-order retirement: commit up to commit_width completed instructions from ROB.
         std::vector<dyn_instruction_t> retired_instrs;
         size_t committed = rob_.commit(knobs_.commit_width, current_cycle_, retired_instrs);
-        total_instructions_retired_ += committed;
+        total_uops_retired_ += committed;
 
         // Process retiring instructions.
         for (const auto &ret_instr : retired_instrs) {
-            ++get_or_create_pid_stats(ret_instr.pid).instructions_retired;
             if (ret_instr.op_type == cpu_op_type_t::OP_LOAD) {
                 // Retire load from Load Queue.
                 lsq_.commit_load(ret_instr.seq_id);
             } else if (ret_instr.op_type == cpu_op_type_t::OP_STORE) {
                 // Mark store committed in Store Queue, allowing it to drain to L1D cache.
                 lsq_.commit_store(ret_instr.seq_id);
+            } else {
+                // Architectural instruction commit (OP_ALU / OP_BRANCH_*).
+                ++total_instructions_retired_;
+                ++get_or_create_pid_stats(ret_instr.pid).instructions_retired;
             }
         }
 
@@ -669,7 +701,8 @@ cpu_core_t::step_cycles(uint64_t num_cycles)
                 int64_t l3_m_before = (cache_hierarchy_->get_l3_mshr() != nullptr)
                     ? cache_hierarchy_->get_l3_mshr()->get_stats().total_allocations : 0;
 
-                cache_access_result_t c_res = cache_hierarchy_->request(knobs_.core_id, memref);
+                cache_access_result_t c_res =
+                    cache_hierarchy_->request(knobs_.core_id, memref, current_cycle_);
 
                 int64_t l1d_m_after = (cache_hierarchy_->get_l1d_mshr(knobs_.core_id) != nullptr)
                     ? cache_hierarchy_->get_l1d_mshr(knobs_.core_id)->get_stats().total_allocations : 0;
@@ -696,13 +729,15 @@ cpu_core_t::flush_and_drain_pipeline()
             if (committed == 0) {
                 break;
             }
-            total_instructions_retired_ += committed;
+            total_uops_retired_ += committed;
             for (const auto &ret_instr : retired_instrs) {
-                ++get_or_create_pid_stats(ret_instr.pid).instructions_retired;
                 if (ret_instr.op_type == cpu_op_type_t::OP_LOAD) {
                     lsq_.commit_load(ret_instr.seq_id);
                 } else if (ret_instr.op_type == cpu_op_type_t::OP_STORE) {
                     lsq_.commit_store(ret_instr.seq_id);
+                } else {
+                    ++total_instructions_retired_;
+                    ++get_or_create_pid_stats(ret_instr.pid).instructions_retired;
                 }
             }
             std::vector<dyn_instruction_t> drained_stores;
@@ -786,6 +821,7 @@ cpu_core_t::reset()
     pid_stats_.clear();
     total_instructions_fetched_ = 0;
     total_instructions_retired_ = 0;
+    total_uops_retired_ = 0;
     total_loads_ = 0;
     total_stores_ = 0;
     branch_squash_cycles_ = 0;

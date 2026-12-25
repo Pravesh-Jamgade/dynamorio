@@ -36,6 +36,15 @@
 
 #include "mmu/page_table.h" // Include class declarations.
 
+#include <algorithm>
+#include <fstream>
+#include <sstream>
+#include <string>
+#ifdef __linux__
+#    include <fcntl.h>
+#    include <unistd.h>
+#endif
+
 namespace dynamorio {  // Outer DynamoRIO namespace.
 namespace drmemtrace { // DrMemtrace simulation namespace.
 
@@ -227,6 +236,17 @@ radix_page_table_t::walk_and_populate(
     // Start walking from the Level 4 (PML4) root node.
     radix_table_node_t *cur_node = root_node_.get();
     bool faulted = false;
+    int pre_roi_res_cache = -1; // -1 = unknown, 0 = not pre-ROI resident, 1 = pre-ROI resident.
+    auto is_pre_roi_res = [&]() -> bool {
+        if (pre_roi_res_cache < 0) {
+            pre_roi_res_cache =
+                (owner_mgr_ != nullptr &&
+                 owner_mgr_->is_pre_roi_resident_page(pid_, vaddr))
+                ? 1
+                : 0;
+        }
+        return pre_roi_res_cache == 1;
+    };
     // Descend from Level 4 down to `terminal_level`.
     for (int lvl = static_cast<int>(ptw_level_t::PTW_LEVEL_4_PML4E);
          lvl >= static_cast<int>(terminal_level); --lvl) {
@@ -248,10 +268,13 @@ radix_page_table_t::walk_and_populate(
                     ? page_size_kind_t::PAGE_SIZE_1GB
                     : page_size_kind_t::PAGE_SIZE_2MB;
             }
-            // If the leaf entry is not yet present, handle a first-touch demand fault.
+            // If the leaf entry is not yet present, check whether it was already faulted
+            // by the OS before ROI entry (e.g., during tracer FUNC_ONLY fast-forward).
             if (!entry.is_present()) {
-                faulted = true;      // Mark that this walk incurred a demand page fault.
-                ++page_fault_count_; // Increment per-process demand fault count.
+                if (!is_pre_roi_res()) {
+                    faulted = true;      // Genuine OS demand page fault!
+                    ++page_fault_count_; // Increment per-process demand fault count.
+                }
                 addr_t leaf_frame =
                     resolve_leaf_physical_frame(vaddr, leaf_kind, external_v2p);
                 entry.set_present(true);
@@ -321,6 +344,11 @@ radix_page_table_t::walk_and_populate(
                         } else {                                                        // Sibling was unmapped / invalid in pagemap!
                             has_valid_pfn = false;                                      // Mark sibling sub-entry invalid.
                         }
+                    } else if (owner_mgr_ != nullptr &&
+                               owner_mgr_->is_pre_roi_resident_page(pid_, cur_vaddr)) {
+                        // Sibling page was already faulted and resident in Linux before ROI:
+                        // its PTE on the 64B leaf cache line is genuinely valid!
+                        has_valid_pfn = true;
                     } else {                                                            // Unmapped sibling PTE with no external pagemap.
                         has_valid_pfn = false;                                          // Keep sub-entry INVALID in sector block!
                     }
@@ -362,7 +390,7 @@ radix_page_table_t::walk_and_populate(
             return true;
         }
         // Intermediate level: check if the child page table node already exists.
-        if (cur_node->get_child(idx) == nullptr) {
+        if (cur_node->get_child(idx) == nullptr && !is_pre_roi_res()) {
             faulted = true; // Allocating a missing intermediate page table node.
         }
         radix_table_node_t *child_node = ensure_child_node(cur_node, idx);
@@ -421,6 +449,42 @@ radix_page_table_t::lookup_non_faulting(addr_t vaddr, addr_t *phys_addr_out,
     return false;
 }
 
+void
+radix_page_table_t::touch_pre_roi_page(
+    addr_t vaddr, const std::unordered_map<addr_t, addr_t> *external_v2p,
+    const huge_page_detector_t *huge_detector)
+{
+    page_size_kind_t target_kind = page_size_kind_t::PAGE_SIZE_4KB;
+    if (huge_detector != nullptr) {
+        target_kind = huge_detector->get_page_size_kind(pid_, vaddr);
+    }
+    ptw_level_t terminal_level = page_size_helper_t::get_terminal_level(target_kind);
+    radix_table_node_t *cur_node = root_node_.get();
+    for (int lvl = static_cast<int>(ptw_level_t::PTW_LEVEL_4_PML4E);
+         lvl >= static_cast<int>(terminal_level); --lvl) {
+        ptw_level_t cur_level = static_cast<ptw_level_t>(lvl);
+        size_t idx = page_size_helper_t::extract_level_index(vaddr, cur_level);
+        page_table_entry_t &entry = cur_node->get_entry(idx);
+        bool existing_huge_leaf =
+            entry.is_present() && entry.is_huge_page() &&
+            (cur_level == ptw_level_t::PTW_LEVEL_3_PDPTE ||
+             cur_level == ptw_level_t::PTW_LEVEL_2_PDE);
+        if (cur_level == terminal_level || existing_huge_leaf) {
+            if (!entry.is_present()) {
+                addr_t leaf_frame =
+                    resolve_leaf_physical_frame(vaddr, target_kind, external_v2p);
+                entry.set_present(true);
+                entry.set_writable(true);
+                entry.set_user_accessible(true);
+                entry.set_huge_page(target_kind != page_size_kind_t::PAGE_SIZE_4KB);
+                entry.set_phys_addr(leaf_frame);
+            }
+            return;
+        }
+        cur_node = ensure_child_node(cur_node, idx);
+    }
+}
+
 mmu_address_space_manager_t::mmu_address_space_manager_t(addr_t pt_phys_base,
                                                          addr_t data_phys_base)
     // Initialize the shared physical frame allocator with the specified base regions.
@@ -428,6 +492,18 @@ mmu_address_space_manager_t::mmu_address_space_manager_t(addr_t pt_phys_base,
     // Initialize the shared huge page detector.
     , huge_page_detector_(2)
 {
+}
+
+mmu_address_space_manager_t::~mmu_address_space_manager_t()
+{
+#ifdef __linux__
+    for (auto &kv : pagemap_fds_) {
+        if (kv.second >= 0) {
+            close(kv.second);
+        }
+    }
+#endif
+    pagemap_fds_.clear();
 }
 
 radix_page_table_t *
@@ -441,6 +517,7 @@ mmu_address_space_manager_t::get_or_create_page_table(memref_pid_t pid)
     // Create a new radix_page_table_t for `pid`.
     std::unique_ptr<radix_page_table_t> pt(
         new radix_page_table_t(pid, &frame_allocator_));
+    pt->set_owner_manager(this);
     radix_page_table_t *pt_ptr = pt.get();
     page_tables_[pid] = std::move(pt);
     return pt_ptr;
@@ -493,6 +570,106 @@ mmu_address_space_manager_t::get_external_v2p_map(memref_pid_t pid) const
         return &it_global->second;
     }
     return nullptr;
+}
+
+void
+mmu_address_space_manager_t::prepopulate_page(memref_pid_t pid, addr_t vaddr)
+{
+    radix_page_table_t *pt = get_or_create_page_table(pid);
+    if (pt == nullptr) {
+        return;
+    }
+    pt->touch_pre_roi_page(vaddr, get_external_v2p_map(pid), &huge_page_detector_);
+}
+
+void
+mmu_address_space_manager_t::snapshot_pre_roi_vmas(memref_pid_t pid)
+{
+#ifdef __linux__
+    if (pid <= 0 || pre_roi_vmas_.find(pid) != pre_roi_vmas_.end()) {
+        return;
+    }
+    std::ostringstream maps_path;
+    maps_path << "/proc/" << pid << "/maps";
+    std::ifstream ifs(maps_path.str().c_str());
+    if (!ifs.is_open()) {
+        return;
+    }
+    std::vector<std::pair<addr_t, addr_t>> ranges;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        size_t dash = line.find('-');
+        size_t sp = line.find(' ');
+        if (dash == std::string::npos || sp == std::string::npos || dash >= sp) {
+            continue;
+        }
+        addr_t start_va = 0;
+        addr_t end_va = 0;
+        try {
+            start_va = static_cast<addr_t>(std::stoull(line.substr(0, dash), nullptr, 16));
+            end_va = static_cast<addr_t>(
+                std::stoull(line.substr(dash + 1, sp - dash - 1), nullptr, 16));
+        } catch (...) {
+            continue;
+        }
+        if (end_va > start_va) {
+            ranges.emplace_back(start_va, end_va);
+        }
+    }
+    if (ranges.empty()) {
+        return;
+    }
+    std::sort(ranges.begin(), ranges.end());
+    pre_roi_vmas_[pid] = std::move(ranges);
+
+    std::ostringstream pm_path;
+    pm_path << "/proc/" << pid << "/pagemap";
+    int fd = open(pm_path.str().c_str(), O_RDONLY);
+    if (fd >= 0) {
+        pagemap_fds_[pid] = fd;
+    }
+#else
+    (void)pid;
+#endif
+}
+
+bool
+mmu_address_space_manager_t::is_pre_roi_resident_page(memref_pid_t pid,
+                                                      addr_t vaddr) const
+{
+#ifdef __linux__
+    auto vit = pre_roi_vmas_.find(pid);
+    if (vit == pre_roi_vmas_.end() || vit->second.empty()) {
+        return false;
+    }
+    const auto &ranges = vit->second;
+    auto it = std::upper_bound(
+        ranges.begin(), ranges.end(), vaddr,
+        [](addr_t va, const std::pair<addr_t, addr_t> &r) { return va < r.first; });
+    if (it == ranges.begin()) {
+        return false;
+    }
+    --it;
+    if (vaddr < it->first || vaddr >= it->second) {
+        return false;
+    }
+    auto fit = pagemap_fds_.find(pid);
+    if (fit == pagemap_fds_.end() || fit->second < 0) {
+        return false;
+    }
+    uint64_t pm_entry = 0;
+    off_t offset = static_cast<off_t>((vaddr >> 12) * sizeof(uint64_t));
+    ssize_t nread = pread(fit->second, &pm_entry, sizeof(pm_entry), offset);
+    if (nread != static_cast<ssize_t>(sizeof(pm_entry))) {
+        return false;
+    }
+    // Bit 63 = page present in RAM, Bit 62 = page swapped (both mean OS already faulted it).
+    return ((pm_entry & (3ULL << 62)) != 0);
+#else
+    (void)pid;
+    (void)vaddr;
+    return false;
+#endif
 }
 
 } // namespace drmemtrace

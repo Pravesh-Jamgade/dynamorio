@@ -153,6 +153,9 @@ mshr_table_t::coalesce_secondary(mshr_entry_t *entry, uint64_t ref_id)
 size_t
 mshr_table_t::retire_completed_fills(uint64_t current_cycle)
 {
+    if (active_count_ == 0) {
+        return 0;
+    }
     // Track count of completed entries.
     size_t retired = 0;
 

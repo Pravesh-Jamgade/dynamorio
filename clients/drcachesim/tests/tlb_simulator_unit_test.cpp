@@ -922,8 +922,9 @@ unit_test_ooo_cpu_simulator()
     assert(core != nullptr);
     core->flush_and_drain_pipeline();
 
-    // Verify all instructions retired from the ROB.
-    assert(core->total_instructions_retired() > 20);
+    // Verify all architectural instructions and ROB uops retired cleanly.
+    assert(core->total_instructions_retired() == 20);
+    assert(core->total_uops_retired() == 30);
     assert(core->get_current_cycle() > 20);
     assert(core->get_ipc() > 0.0);
     assert(core->get_cpi() > 0.0);
@@ -2254,7 +2255,8 @@ unit_test_roi_gating()
         assert(core != nullptr);
         core->flush_and_drain_pipeline();
         assert(core->get_pid_stats().at(10).instructions_fetched == 3);
-        assert(core->total_instructions_retired() == 4);
+        assert(core->total_instructions_retired() == 3);
+        assert(core->total_uops_retired() == 4);
 
         std::ostringstream csv_out;
         sim.print_csv_stats(csv_out);
@@ -2303,6 +2305,71 @@ unit_test_roi_gating()
         assert(csv.find("roi_entries, 1") != std::string::npos);
         assert(csv.find("roi_skipped_refs, 3") != std::string::npos);
         assert(csv.find("roi_active_refs, 2") != std::string::npos);
+    }
+
+    // Case 3: Verify all 5 accounting invariants:
+    //   (a) Pre-ROI skipped refs pre-populate radix page table -> 0 spurious ROI page faults.
+    //   (b) Genuine ROI page fault serializes core: page_fault_stall_cycles == faults * penalty <= cycles.
+    //   (c) instructions_retired == instructions_fetched <= uops_retired.
+    //   (d) L2 & L3 MSHRs allocate on L2/LLC misses and retire on cycle ticks.
+    //   (e) No duplicate ptw_level4 row in CSV output.
+    {
+        cpu_simulator_knobs_t knobs;
+        knobs.num_cores = 1;
+        knobs.roi_mode = "after_func";
+        knobs.page_fault_penalty = 2000;
+        knobs.enable_wrong_path = false;
+        cpu_simulator_t sim(knobs);
+
+        // Pre-ROI init touches code page 0x400000 and data page 0x10000000.
+        assert(sim.process_memref(generate_mem_ref(0x400000, 0x400000, 30, 30, TRACE_TYPE_INSTR)));
+        assert(sim.process_memref(generate_mem_ref(0x10000000, 0x400000, 30, 30, TRACE_TYPE_WRITE)));
+
+        // Barrier function returns -> opens ROI.
+        assert(sim.process_memref(make_marker(30, 30, TRACE_MARKER_TYPE_FUNC_ID, 0)));
+        assert(sim.process_memref(make_marker(30, 30, TRACE_MARKER_TYPE_FUNC_RETADDR, 0x400010)));
+        assert(sim.process_memref(make_marker(30, 30, TRACE_MARKER_TYPE_FUNC_ID, 0)));
+        assert(sim.process_memref(make_marker(30, 30, TRACE_MARKER_TYPE_FUNC_RETVAL, 0)));
+
+        // ROI accesses the ALREADY-INITIALIZED code & data pages -> must trigger 0 page faults!
+        assert(sim.process_memref(generate_mem_ref(0x400020, 0x400020, 30, 30, TRACE_TYPE_INSTR)));
+        assert(sim.process_memref(generate_mem_ref(0x10000040, 0x400020, 30, 30, TRACE_TYPE_READ)));
+        // ROI now accesses a BRAND-NEW never-before-touched page 0x20000000 -> exactly 1 genuine fault!
+        assert(sim.process_memref(generate_mem_ref(0x400024, 0x400024, 30, 30, TRACE_TYPE_INSTR)));
+        assert(sim.process_memref(generate_mem_ref(0x20000000, 0x400024, 30, 30, TRACE_TYPE_READ)));
+
+        cpu_core_t *core = sim.get_core(0);
+        assert(core != nullptr);
+        core->flush_and_drain_pipeline();
+
+        // (a) & (b): Exactly 1 genuine page fault, serialized cleanly with stall <= cycles.
+        assert(sim.get_l2_tlb(0)->get_page_table_walker()->get_stats().get_page_faults() == 1);
+        assert(core->page_fault_stall_cycles() == 2000);
+        assert(static_cast<uint64_t>(core->page_fault_stall_cycles()) <= core->get_current_cycle());
+
+        // (c): Architectural instructions retired == fetched (2), uops == 4 (2 instr + 2 loads).
+        assert(core->total_instructions_fetched() == 2);
+        assert(core->total_instructions_retired() == 2);
+        assert(core->total_uops_retired() == 4);
+
+        // (d): L1D, L2, and L3 MSHRs all recorded allocations for the cold DRAM misses!
+        assert(sim.get_cache_hierarchy()->get_l1d_mshr(0)->get_stats().total_allocations >= 2);
+        assert(sim.get_cache_hierarchy()->get_l2_mshr(0)->get_stats().total_allocations >= 2);
+        assert(sim.get_cache_hierarchy()->get_l3_mshr()->get_stats().total_allocations >= 2);
+
+        // (e): CSV has ptw_level0..3, uops_retired, canonical 3Cs (no duplicate cold misses), and NO ptw_level4.
+        std::ostringstream csv_out;
+        sim.print_csv_stats(csv_out);
+        std::string csv = csv_out.str();
+        assert(csv.find("uops_retired, 4") != std::string::npos);
+        assert(csv.find("L1D compulsory misses,") != std::string::npos);
+        assert(csv.find("L1D capacity misses,") != std::string::npos);
+        assert(csv.find("L1D conflict misses,") != std::string::npos);
+        assert(csv.find("L1D cold misses,") == std::string::npos);
+        assert(csv.find("L2TLB conflict misses,") != std::string::npos);
+        assert(csv.find("L2TLB cold misses,") == std::string::npos);
+        assert(csv.find("cpu0,ptw_level3,") != std::string::npos);
+        assert(csv.find("cpu0,ptw_level4,") == std::string::npos);
     }
 }
 

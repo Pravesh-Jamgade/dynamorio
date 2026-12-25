@@ -192,9 +192,19 @@ bbdup_instr_counting_enabled()
 }
 
 static bool
+bbdup_roi_func_only_enabled()
+{
+    if (op_offline.get_value() || op_record_function.get_value().empty())
+        return false;
+    const std::string &mode = op_roi_mode.get_value();
+    return (mode == "func" || mode == "after_func");
+}
+
+static bool
 bbdup_duplication_enabled()
 {
-    return attached_midway || bbdup_instr_counting_enabled();
+    return attached_midway || bbdup_instr_counting_enabled() ||
+        bbdup_roi_func_only_enabled();
 }
 
 // If we have both BBDUP_MODE_TRACE and BBDUP_MODE_L0_FILTER, then L0 filter is active
@@ -320,9 +330,10 @@ event_bb_setup(void *drbbdup_ctx, void *drcontext, void *tag, instrlist_t *bb,
             res = drbbdup_register_case_encoding(drbbdup_ctx, BBDUP_MODE_L0_FILTER);
             DR_ASSERT(res == DRBBDUP_SUCCESS);
         }
-        // XXX i#2039: We have possible future use cases for BBDUP_MODE_FUNC_ONLY
-        // to track functions during no-tracing periods, possibly replacing the
-        // NOP mode for some of those.  For now it is not enabled.
+        if (bbdup_roi_func_only_enabled()) {
+            res = drbbdup_register_case_encoding(drbbdup_ctx, BBDUP_MODE_FUNC_ONLY);
+            DR_ASSERT(res == DRBBDUP_SUCCESS);
+        }
     } else {
         /* Tracing is always on, so we have just one type of instrumentation and
          * do not need block duplication.
@@ -450,6 +461,8 @@ instrumentation_drbbdup_init()
         ++opts.non_default_case_limit; // BBDUP_MODE_COUNT.
     if (op_L0_filter_until_instrs.get_value())
         ++opts.non_default_case_limit; // BBDUP_MODE_L0_FILTER.
+    if (bbdup_roi_func_only_enabled())
+        ++opts.non_default_case_limit; // BBDUP_MODE_FUNC_ONLY.
     // Save per-thread heap for a feature we do not need.
     opts.never_enable_dynamic_handling = true;
     drbbdup_status_t res = drbbdup_init(&opts);
@@ -475,6 +488,12 @@ instrumentation_init()
         tracing_mode.store(BBDUP_MODE_COUNT, std::memory_order_release);
     else if (op_L0_filter_until_instrs.get_value())
         tracing_mode.store(BBDUP_MODE_L0_FILTER, std::memory_order_release);
+    else if (bbdup_roi_func_only_enabled()) {
+        tracing_mode.store(BBDUP_MODE_FUNC_ONLY, std::memory_order_release);
+        dr_fprintf(STDERR,
+                   "[ROI] Fast-forwarding pre-ROI in tracer FUNC_ONLY mode (zero memref "
+                   "piping) until -record_function triggers...\n");
+    }
 
 #ifdef DELAYED_CHECK_INLINED
     drx_init();
@@ -521,16 +540,39 @@ event_pre_detach()
  * Tracing instrumentation.
  */
 
+static std::atomic<bool> roi_tracer_activated(false);
+
 static void
 append_marker_seg_base(void *drcontext, func_trace_entry_vector_t *vec)
 {
     per_thread_t *data = (per_thread_t *)drmgr_get_tls_field(drcontext, tls_idx);
     if (BUF_PTR(data->seg_base) == NULL)
         return; /* This thread was filtered out. */
+    bool should_activate_trace = false;
+    if (bbdup_roi_func_only_enabled() &&
+        !roi_tracer_activated.load(std::memory_order_acquire)) {
+        const std::string &rmode = op_roi_mode.get_value();
+        for (int i = 0; i < vec->size; i++) {
+            if ((rmode == "func" &&
+                 vec->entries[i].marker_type == TRACE_MARKER_TYPE_FUNC_RETADDR) ||
+                (rmode == "after_func" &&
+                 vec->entries[i].marker_type == TRACE_MARKER_TYPE_FUNC_RETVAL)) {
+                should_activate_trace = true;
+                break;
+            }
+        }
+    }
     for (int i = 0; i < vec->size; i++) {
         BUF_PTR(data->seg_base) +=
             instru->append_marker(BUF_PTR(data->seg_base), vec->entries[i].marker_type,
                                   vec->entries[i].marker_value);
+    }
+    if (should_activate_trace && !roi_tracer_activated.exchange(true)) {
+        tracing_mode.store(BBDUP_MODE_TRACE, std::memory_order_release);
+        dr_fprintf(STDERR,
+                   "[ROI] ROI trigger reached (%s mode) — switching tracer to full "
+                   "memory tracing!\n",
+                   op_roi_mode.get_value().c_str());
     }
     /* In a filtered data-only trace, a block with no memrefs today still has
      * a redzone check at the end guarding a clean call to memtrace(), but to

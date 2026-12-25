@@ -165,6 +165,7 @@ cpu_simulator_t::cpu_simulator_t(const cpu_simulator_knobs_t &knobs)
         core_knobs.enable_wrong_path = knobs_.enable_wrong_path;
         core_knobs.max_speculative_depth = knobs_.max_speculative_depth;
         core_knobs.fast_timing = knobs_.fast_timing;
+        core_knobs.page_fault_penalty = knobs_.page_fault_penalty;
 
         // Construct the core pipeline coupling Front-End, ROB, LSQ, TLBs, and 3-level cache!
         cores_[i].reset(new cpu_core_t(core_knobs, cache_hierarchy_.get(),
@@ -255,6 +256,10 @@ cpu_simulator_t::dispatch_memref_direct(const memref_t &memref) const
                 if (sit == last_func_was_syscall_.end() || !sit->second) {
                     ++roi_depth_by_tid_[memref.marker.tid];
                     ++roi_entries_;
+                    if (knobs_.roi_mode == "func" && roi_entries_ == 1 &&
+                        address_space_mgr_ != nullptr && memref.marker.pid > 0) {
+                        address_space_mgr_->snapshot_pre_roi_vmas(memref.marker.pid);
+                    }
                 }
             } else if (memref.marker.marker_type == TRACE_MARKER_TYPE_FUNC_RETVAL) {
                 auto sit = last_func_was_syscall_.find(memref.marker.tid);
@@ -268,6 +273,10 @@ cpu_simulator_t::dispatch_memref_direct(const memref_t &memref) const
                         --it->second;
                     }
                     if (knobs_.roi_mode == "after_func") {
+                        if (!roi_barrier_passed_ && address_space_mgr_ != nullptr &&
+                            memref.marker.pid > 0) {
+                            address_space_mgr_->snapshot_pre_roi_vmas(memref.marker.pid);
+                        }
                         roi_barrier_passed_ = true;
                     }
                 }
@@ -277,18 +286,41 @@ cpu_simulator_t::dispatch_memref_direct(const memref_t &memref) const
     }
 
     // Apply ROI gating when -roi_mode is "func" or "after_func".
+    bool skip_for_roi = false;
     if (knobs_.roi_mode == "func") {
         auto it = roi_depth_by_tid_.find(memref.data.tid);
         if (it == roi_depth_by_tid_.end() || it->second == 0) {
-            ++roi_skipped_refs_;
-            return true;
+            skip_for_roi = true;
         }
-        ++roi_active_refs_;
     } else if (knobs_.roi_mode == "after_func") {
         if (!roi_barrier_passed_) {
-            ++roi_skipped_refs_;
-            return true;
+            skip_for_roi = true;
         }
+    }
+    if (skip_for_roi) {
+        ++roi_skipped_refs_;
+        if ((roi_skipped_refs_ % 100000000ULL) == 0) {
+            std::cerr << "[ROI-SKIP] Skipped " << roi_skipped_refs_
+                      << " pre/inter-ROI references (waiting for ROI)...\n";
+        }
+        // Silently pre-populate the software radix page table for pages touched before ROI
+        // so already-allocated memory does not trigger spurious OS demand page faults in ROI.
+        if (address_space_mgr_ != nullptr &&
+            (type_is_instr(memref.instr.type) || memref.data.type == TRACE_TYPE_READ ||
+             memref.data.type == TRACE_TYPE_WRITE)) {
+            memref_pid_t pid = memref.data.pid;
+            addr_t vaddr = type_is_instr(memref.instr.type) ? memref.instr.addr
+                                                            : memref.data.addr;
+            addr_t vpn = vaddr >> 12;
+            if (pid != last_pre_roi_pid_ || vpn != last_pre_roi_vpn_) {
+                address_space_mgr_->prepopulate_page(pid, vaddr);
+                last_pre_roi_pid_ = pid;
+                last_pre_roi_vpn_ = vpn;
+            }
+        }
+        return true;
+    }
+    if (knobs_.roi_mode == "func" || knobs_.roi_mode == "after_func") {
         ++roi_active_refs_;
     }
 
@@ -480,7 +512,8 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
 
     // Gather aggregated scalar values.
     uint64_t total_cycles = 0;              // Aggregate processor cycles.
-    int64_t total_retired = 0;             // Aggregate instructions retired.
+    int64_t total_retired = 0;             // Aggregate architectural instructions retired.
+    int64_t total_uops_retired = 0;        // Aggregate ROB uops retired (instrs + loads + stores).
     int64_t total_fetched = 0;             // Aggregate instructions fetched.
     int64_t total_loads = 0;               // Aggregate load instructions.
     int64_t total_stores = 0;              // Aggregate store instructions.
@@ -511,7 +544,8 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
     for (unsigned int i = 0; i < knobs_.num_cores; ++i) {
         if (cores_[i] != nullptr) {
             total_cycles += cores_[i]->get_current_cycle();                                         // Cycles.
-            total_retired += cores_[i]->total_instructions_retired();                              // Commits.
+            total_retired += cores_[i]->total_instructions_retired();                              // Arch instr commits.
+            total_uops_retired += cores_[i]->total_uops_retired();                                 // Total ROB uop commits.
             total_fetched += cores_[i]->total_instructions_fetched();                              // Fetches.
             total_loads += cores_[i]->total_loads();                                               // Loads.
             total_stores += cores_[i]->total_stores();                                             // Stores.
@@ -645,8 +679,9 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
     os << "ipc, " << overall_ipc << "\n";                                           // Output IPC.
     os << "cpi, " << overall_cpi << "\n";                                           // Output CPI.
     os << "cycles, " << total_cycles << "\n";                                       // Output total cycles.
-    os << "instructions_retired, " << total_retired << "\n";                         // Output committed instrs.
-    os << "instructions_fetched, " << total_fetched << "\n";                         // Output fetched instrs.
+    os << "instructions_retired, " << total_retired << "\n";                         // Output committed arch instrs.
+    os << "uops_retired, " << total_uops_retired << "\n";                          // Output total ROB uop commits.
+    os << "instructions_fetched, " << total_fetched << "\n";                       // Output fetched instrs.
     os << "loads, " << total_loads << "\n";                                         // Output total loads.
     os << "stores, " << total_stores << "\n";                                       // Output total stores.
     os << "branch_squash_cycles, " << total_branch_squash_cycles << "\n";           // Output squash cycles.
@@ -690,14 +725,14 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
             int64_t hits = l1i_stats->get_metric(metric_name_t::HITS);              // L1I hits.
             int64_t misses = l1i_stats->get_metric(metric_name_t::MISSES);          // L1I misses.
             int64_t comp_misses = l1i_stats->get_metric(metric_name_t::COMPULSORY_MISSES); // Compulsory.
-            int64_t cold_misses = l1i_stats->get_metric(metric_name_t::COLD_MISSES);       // Cold misses.
-            int64_t cap_misses = l1i_stats->get_metric(metric_name_t::CAPACITY_MISSES);    // Capacity misses.
+            int64_t cap_misses = l1i_stats->get_metric(metric_name_t::CAPACITY_MISSES);    // Capacity.
+            int64_t conf_misses = l1i_stats->get_metric(metric_name_t::CONFLICT_MISSES);   // Conflict.
             double miss_rate = (hits + misses > 0) ? (static_cast<double>(misses) / (hits + misses)) : 0.0; // Rate.
             os << "L1I hits, " << hits << "\n";                                     // Output L1I hits.
             os << "L1I misses, " << misses << "\n";                                 // Output L1I misses.
-            os << "L1I cold misses, " << cold_misses << "\n";                       // Output L1I cold misses.
-            os << "L1I capacity misses, " << cap_misses << "\n";                   // Output L1I capacity misses.
             os << "L1I compulsory misses, " << comp_misses << "\n";                 // Output compulsory.
+            os << "L1I capacity misses, " << cap_misses << "\n";                    // Output capacity.
+            os << "L1I conflict misses, " << conf_misses << "\n";                   // Output conflict.
             os << "L1I miss rate, " << miss_rate << "\n";                           // Output miss rate.
         }
         if (cache_hierarchy_->get_l1i_mshr(0) != nullptr) {
@@ -717,14 +752,14 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
             int64_t hits = l1d_stats->get_metric(metric_name_t::HITS);              // L1D hits.
             int64_t misses = l1d_stats->get_metric(metric_name_t::MISSES);          // L1D misses.
             int64_t comp_misses = l1d_stats->get_metric(metric_name_t::COMPULSORY_MISSES); // Compulsory.
-            int64_t cold_misses = l1d_stats->get_metric(metric_name_t::COLD_MISSES);       // Cold misses.
-            int64_t cap_misses = l1d_stats->get_metric(metric_name_t::CAPACITY_MISSES);    // Capacity misses.
+            int64_t cap_misses = l1d_stats->get_metric(metric_name_t::CAPACITY_MISSES);    // Capacity.
+            int64_t conf_misses = l1d_stats->get_metric(metric_name_t::CONFLICT_MISSES);   // Conflict.
             double miss_rate = (hits + misses > 0) ? (static_cast<double>(misses) / (hits + misses)) : 0.0; // Rate.
             os << "L1D hits, " << hits << "\n";                                     // Output L1D hits.
             os << "L1D misses, " << misses << "\n";                                 // Output L1D misses.
-            os << "L1D cold misses, " << cold_misses << "\n";                       // Output L1D cold misses.
-            os << "L1D capacity misses, " << cap_misses << "\n";                   // Output L1D capacity misses.
             os << "L1D compulsory misses, " << comp_misses << "\n";                 // Output compulsory.
+            os << "L1D capacity misses, " << cap_misses << "\n";                    // Output capacity.
+            os << "L1D conflict misses, " << conf_misses << "\n";                   // Output conflict.
             os << "L1D miss rate, " << miss_rate << "\n";                           // Output miss rate.
         }
         if (cache_hierarchy_->get_l1d_mshr(0) != nullptr) {
@@ -749,8 +784,8 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
             int64_t hits = l2_stats->get_metric(metric_name_t::HITS);                // L2 hits.
             int64_t misses = l2_stats->get_metric(metric_name_t::MISSES);            // L2 misses.
             int64_t comp_misses = l2_stats->get_metric(metric_name_t::COMPULSORY_MISSES); // Compulsory.
-            int64_t cold_misses = l2_stats->get_metric(metric_name_t::COLD_MISSES);       // Cold misses.
-            int64_t cap_misses = l2_stats->get_metric(metric_name_t::CAPACITY_MISSES);    // Capacity misses.
+            int64_t cap_misses = l2_stats->get_metric(metric_name_t::CAPACITY_MISSES);    // Capacity.
+            int64_t conf_misses = l2_stats->get_metric(metric_name_t::CONFLICT_MISSES);   // Conflict.
             int64_t child_hits = l2_stats->get_metric(metric_name_t::CHILD_HITS);    // Child hits.
             double local_miss_rate = (hits + misses > 0) ? (static_cast<double>(misses) / (hits + misses)) : 0.0;
             double total_miss_rate = (child_hits + hits + misses > 0)
@@ -758,9 +793,9 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
                 : 0.0;
             os << "L2 hits, " << hits << "\n";                                       // Output L2 hits.
             os << "L2 misses, " << misses << "\n";                                   // Output L2 misses.
-            os << "L2 cold misses, " << cold_misses << "\n";                         // Output L2 cold misses.
-            os << "L2 capacity misses, " << cap_misses << "\n";                     // Output L2 capacity misses.
             os << "L2 compulsory misses, " << comp_misses << "\n";                   // Output compulsory.
+            os << "L2 capacity misses, " << cap_misses << "\n";                      // Output capacity.
+            os << "L2 conflict misses, " << conf_misses << "\n";                     // Output conflict.
             os << "L2 local miss rate, " << local_miss_rate << "\n";                 // Output local miss rate.
             os << "L2 child hits, " << child_hits << "\n";                           // Output child hits.
             os << "L2 total miss rate, " << total_miss_rate << "\n";                 // Output total miss rate.
@@ -778,8 +813,8 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
             int64_t hits = l3_stats->get_metric(metric_name_t::HITS);                // LLC hits.
             int64_t misses = l3_stats->get_metric(metric_name_t::MISSES);            // LLC misses.
             int64_t comp_misses = l3_stats->get_metric(metric_name_t::COMPULSORY_MISSES); // Compulsory.
-            int64_t cold_misses = l3_stats->get_metric(metric_name_t::COLD_MISSES);       // Cold misses.
-            int64_t cap_misses = l3_stats->get_metric(metric_name_t::CAPACITY_MISSES);    // Capacity misses.
+            int64_t cap_misses = l3_stats->get_metric(metric_name_t::CAPACITY_MISSES);    // Capacity.
+            int64_t conf_misses = l3_stats->get_metric(metric_name_t::CONFLICT_MISSES);   // Conflict.
             int64_t child_hits = l3_stats->get_metric(metric_name_t::CHILD_HITS);    // Child hits.
             double local_miss_rate = (hits + misses > 0) ? (static_cast<double>(misses) / (hits + misses)) : 0.0;
             double total_miss_rate = (child_hits + hits + misses > 0)
@@ -787,9 +822,9 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
                 : 0.0;
             os << "LLC hits, " << hits << "\n";                                      // Output LLC hits.
             os << "LLC misses, " << misses << "\n";                                  // Output LLC misses.
-            os << "LLC cold misses, " << cold_misses << "\n";                         // Output LLC cold misses.
-            os << "LLC capacity misses, " << cap_misses << "\n";                     // Output LLC capacity misses.
             os << "LLC compulsory misses, " << comp_misses << "\n";                  // Output compulsory.
+            os << "LLC capacity misses, " << cap_misses << "\n";                     // Output capacity.
+            os << "LLC conflict misses, " << conf_misses << "\n";                    // Output conflict.
             os << "LLC local miss rate, " << local_miss_rate << "\n";                // Output local miss rate.
             os << "LLC child hits, " << child_hits << "\n";                          // Output child hits.
             os << "LLC total miss rate, " << total_miss_rate << "\n";                // Output total miss rate.
@@ -822,18 +857,18 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
     int64_t total_itlb_hits = 0;                                                    // Aggregate ITLB hits.
     int64_t total_itlb_misses = 0;                                                  // Aggregate ITLB misses.
     int64_t total_itlb_comp_misses = 0;                                             // Aggregate ITLB compulsory misses.
-    int64_t total_itlb_cold_misses = 0;                                             // Aggregate ITLB cold misses.
     int64_t total_itlb_cap_misses = 0;                                              // Aggregate ITLB capacity misses.
+    int64_t total_itlb_conf_misses = 0;                                             // Aggregate ITLB conflict misses.
     int64_t total_dtlb_hits = 0;                                                    // Aggregate DTLB hits.
     int64_t total_dtlb_misses = 0;                                                  // Aggregate DTLB misses.
     int64_t total_dtlb_comp_misses = 0;                                             // Aggregate DTLB compulsory misses.
-    int64_t total_dtlb_cold_misses = 0;                                             // Aggregate DTLB cold misses.
     int64_t total_dtlb_cap_misses = 0;                                              // Aggregate DTLB capacity misses.
+    int64_t total_dtlb_conf_misses = 0;                                             // Aggregate DTLB conflict misses.
     int64_t total_l2tlb_hits = 0;                                                   // Aggregate L2TLB hits.
     int64_t total_l2tlb_misses = 0;                                                 // Aggregate L2TLB misses.
     int64_t total_l2tlb_comp_misses = 0;                                            // Aggregate L2TLB compulsory misses.
-    int64_t total_l2tlb_cold_misses = 0;                                            // Aggregate L2TLB cold misses.
     int64_t total_l2tlb_cap_misses = 0;                                             // Aggregate L2TLB capacity misses.
+    int64_t total_l2tlb_conf_misses = 0;                                            // Aggregate L2TLB conflict misses.
     // Aggregate count of sector block tag hits in L2 TLB.
     int64_t total_l2tlb_sector_tag_hits = 0;
     // Aggregate count of full sector block tag misses in L2 TLB.
@@ -847,22 +882,22 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
             total_itlb_hits += itlbs_[i]->get_stats()->get_metric(metric_name_t::HITS); // Sum hits.
             total_itlb_misses += itlbs_[i]->get_stats()->get_metric(metric_name_t::MISSES); // Sum misses.
             total_itlb_comp_misses += itlbs_[i]->get_stats()->get_metric(metric_name_t::COMPULSORY_MISSES); // Sum compulsory.
-            total_itlb_cold_misses += itlbs_[i]->get_stats()->get_metric(metric_name_t::COLD_MISSES); // Sum cold.
             total_itlb_cap_misses += itlbs_[i]->get_stats()->get_metric(metric_name_t::CAPACITY_MISSES); // Sum capacity.
+            total_itlb_conf_misses += itlbs_[i]->get_stats()->get_metric(metric_name_t::CONFLICT_MISSES); // Sum conflict.
         }
         if (i < dtlbs_.size() && dtlbs_[i] != nullptr && dtlbs_[i]->get_stats() != nullptr) { // Check DTLB.
             total_dtlb_hits += dtlbs_[i]->get_stats()->get_metric(metric_name_t::HITS); // Sum hits.
             total_dtlb_misses += dtlbs_[i]->get_stats()->get_metric(metric_name_t::MISSES); // Sum misses.
             total_dtlb_comp_misses += dtlbs_[i]->get_stats()->get_metric(metric_name_t::COMPULSORY_MISSES); // Sum compulsory.
-            total_dtlb_cold_misses += dtlbs_[i]->get_stats()->get_metric(metric_name_t::COLD_MISSES); // Sum cold.
             total_dtlb_cap_misses += dtlbs_[i]->get_stats()->get_metric(metric_name_t::CAPACITY_MISSES); // Sum capacity.
+            total_dtlb_conf_misses += dtlbs_[i]->get_stats()->get_metric(metric_name_t::CONFLICT_MISSES); // Sum conflict.
         }
         if (i < l2_tlbs_.size() && l2_tlbs_[i] != nullptr && l2_tlbs_[i]->get_stats() != nullptr) { // Check L2TLB.
             total_l2tlb_hits += l2_tlbs_[i]->get_stats()->get_metric(metric_name_t::HITS); // Sum hits.
             total_l2tlb_misses += l2_tlbs_[i]->get_stats()->get_metric(metric_name_t::MISSES); // Sum misses.
             total_l2tlb_comp_misses += l2_tlbs_[i]->get_stats()->get_metric(metric_name_t::COMPULSORY_MISSES); // Sum compulsory.
-            total_l2tlb_cold_misses += l2_tlbs_[i]->get_stats()->get_metric(metric_name_t::COLD_MISSES); // Sum cold.
             total_l2tlb_cap_misses += l2_tlbs_[i]->get_stats()->get_metric(metric_name_t::CAPACITY_MISSES); // Sum capacity.
+            total_l2tlb_conf_misses += l2_tlbs_[i]->get_stats()->get_metric(metric_name_t::CONFLICT_MISSES); // Sum conflict.
             // Cast stats pointer to access extended TLB sector counters.
             tlb_stats_t *ls = (tlb_stats_t *)l2_tlbs_[i]->get_stats();
             // Aggregate sector block tag hits.
@@ -885,28 +920,28 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
         ? (static_cast<double>(total_l2tlb_misses) / (total_l2tlb_hits + total_l2tlb_misses)) // Compute fraction.
         : 0.0;                                                                      // Zero fallback.
 
-    // Emit ITLB CSV statistics.
+    // Emit ITLB CSV statistics (canonical 3Cs: compulsory, capacity, conflict).
     os << "ITLB hits, " << total_itlb_hits << "\n";                                 // Output ITLB hits.
     os << "ITLB misses, " << total_itlb_misses << "\n";                             // Output ITLB misses.
-    os << "ITLB cold misses, " << total_itlb_cold_misses << "\n";                   // Output ITLB cold misses.
-    os << "ITLB capacity misses, " << total_itlb_cap_misses << "\n";               // Output ITLB capacity misses.
     os << "ITLB compulsory misses, " << total_itlb_comp_misses << "\n";             // Output ITLB compulsory misses.
+    os << "ITLB capacity misses, " << total_itlb_cap_misses << "\n";                // Output ITLB capacity misses.
+    os << "ITLB conflict misses, " << total_itlb_conf_misses << "\n";               // Output ITLB conflict misses.
     os << "ITLB miss rate, " << itlb_miss_rate << "\n";                             // Output ITLB miss rate.
 
-    // Emit DTLB CSV statistics.
+    // Emit DTLB CSV statistics (canonical 3Cs: compulsory, capacity, conflict).
     os << "DTLB hits, " << total_dtlb_hits << "\n";                                 // Output DTLB hits.
     os << "DTLB misses, " << total_dtlb_misses << "\n";                             // Output DTLB misses.
-    os << "DTLB cold misses, " << total_dtlb_cold_misses << "\n";                   // Output DTLB cold misses.
-    os << "DTLB capacity misses, " << total_dtlb_cap_misses << "\n";               // Output DTLB capacity misses.
     os << "DTLB compulsory misses, " << total_dtlb_comp_misses << "\n";             // Output DTLB compulsory misses.
+    os << "DTLB capacity misses, " << total_dtlb_cap_misses << "\n";                // Output DTLB capacity misses.
+    os << "DTLB conflict misses, " << total_dtlb_conf_misses << "\n";               // Output DTLB conflict misses.
     os << "DTLB miss rate, " << dtlb_miss_rate << "\n";                             // Output DTLB miss rate.
 
-    // Emit unified L2 TLB CSV statistics.
+    // Emit unified L2 TLB CSV statistics (canonical 3Cs: compulsory, capacity, conflict).
     os << "L2TLB hits, " << total_l2tlb_hits << "\n";                               // Output L2TLB hits.
     os << "L2TLB misses, " << total_l2tlb_misses << "\n";                           // Output L2TLB misses.
-    os << "L2TLB cold misses, " << total_l2tlb_cold_misses << "\n";                 // Output L2TLB cold misses.
-    os << "L2TLB capacity misses, " << total_l2tlb_cap_misses << "\n";             // Output L2TLB capacity misses.
     os << "L2TLB compulsory misses, " << total_l2tlb_comp_misses << "\n";           // Output L2TLB compulsory misses.
+    os << "L2TLB capacity misses, " << total_l2tlb_cap_misses << "\n";              // Output L2TLB capacity misses.
+    os << "L2TLB conflict misses, " << total_l2tlb_conf_misses << "\n";             // Output L2TLB conflict misses.
     os << "L2TLB miss rate, " << l2tlb_miss_rate << "\n";                           // Output L2TLB miss rate.
     os << "L2TLB sector size, " << knobs_.l2_tlb_sector_size << "\n";               // Output L2TLB sector size.
     // Emit sector tag hits in CSV.
@@ -977,9 +1012,6 @@ cpu_simulator_t::print_csv_stats(std::ostream &os) const
             int64_t l4_l3  = m_stats.get_level_cache_hits(ptw_level_t::PTW_LEVEL_4_PML4E, ptw_cache_hit_level_t::HIT_L3);
             int64_t l4_dram = m_stats.get_level_cache_hits(ptw_level_t::PTW_LEVEL_4_PML4E, ptw_cache_hit_level_t::HIT_DRAM);
             os << "cpu" << c << ",ptw_level3, 0, " << l4_l1d << ", " << l4_l2 << ", " << l4_l3 << ", " << l4_dram << "\n";
-
-            // Also emit ptw_level4 as alias for PML4E for 1-based indexers.
-            os << "cpu" << c << ",ptw_level4, 0, " << l4_l1d << ", " << l4_l2 << ", " << l4_l3 << ", " << l4_dram << "\n";
         }
     }
 
